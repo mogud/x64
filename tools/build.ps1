@@ -1,6 +1,6 @@
-# Thin local build orchestration. The FAT builder and disk packer are Lin programs.
+# Build the local preview or GitHub Pages bundle. The FAT builder and disk packer are Lin programs.
 param(
-    [ValidateSet('build','image','all','serve','test','compiler')]
+    [ValidateSet('build','image','all','serve','test','compiler','pages')]
     [string] $Task = 'all',
     [int] $Port = 8640
 )
@@ -13,7 +13,9 @@ $lin = if ($env:LIN_BIN) { $env:LIN_BIN } elseif (Test-Path "$tree\.lin\bin\lin.
     (Resolve-Path -LiteralPath "$tree\.lin\bin\lin.exe").Path
 } else { 'lin' }
 if (Test-Path "$tree\core") { $env:LIN_SYSROOT = (Resolve-Path -LiteralPath $tree).Path }
-$null = New-Item -Type Directory -Force -Path 'build\tools','build\image','dist'
+$pages = $Task -eq 'pages'
+$dist = if ($pages) { 'build/pages' } else { 'dist' }
+$null = New-Item -Type Directory -Force -Path 'build\tools','build\image',$dist
 
 function Invoke-Compiler {
     & $lin @args
@@ -39,7 +41,24 @@ function New-CrossCompiler {
     & build/tools/runtime.exe "$env:LIN_SYSROOT/runtime" build/image/native.bin
     if ($LASTEXITCODE) { throw 'Cannot generate custom runtime IR.' }
     & tools/cross.ps1
-    Invoke-Compiler build --target wasm32-none build/cross -o build/image/cross.bin
+    # The incremental Wasm path can emit two different binaries for identical
+    # compiler sources (X64-005). Keep the on-demand module reproducible.
+    Invoke-Compiler build --no-cache --target wasm32-none build/cross -o build/image/cross.bin
+}
+
+function ConvertTo-PublicImageFile([string]$path) {
+    # Lin embeds source paths in panic messages, even in static archives.
+    # Work on staged copies. A byte-for-byte prefix replacement preserves offsets.
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    $data = $latin.GetString([IO.File]::ReadAllBytes($path))
+    $prefix = (Split-Path -Parent $project).Replace('\','/').TrimEnd('/') + '/'
+    $prefix = $latin.GetString([Text.Encoding]::UTF8.GetBytes($prefix))
+    $pattern = [regex]::Escape($prefix) + '(?=[\w./-]+\.lin\x00)'
+    $clean = [regex]::Replace($data,$pattern,'/src/'.PadRight($prefix.Length,'/'))
+    if ($clean.Length -ne $data.Length -or $clean -match '[a-z]:[\\/](?![\\/])[^:\x00\r\n]{1,512}\.lin\x00') {
+        throw "Unrecognized build path in $path"
+    }
+    if (!$data.Equals($clean)) { [IO.File]::WriteAllBytes($path,$latin.GetBytes($clean)) }
 }
 
 function New-DesktopImage {
@@ -54,6 +73,17 @@ function New-DesktopImage {
     $bold = if ($env:X64_BOLD_FONT) { $env:X64_BOLD_FONT } else { $regular }
     $mono = if ($env:X64_MONO_FONT) { $env:X64_MONO_FONT } else { "$fonts\CascadiaMono.ttf" }
     $cjk = if ($env:X64_CJK_FONT) { $env:X64_CJK_FONT } else { "$fonts\NotoSansSC-VF.ttf" }
+    if ($pages) {
+        # Release inputs must agree with the font notices in site/notices.txt.
+        $mono = 'build/pages-fonts/CascadiaMono.ttf'
+        $uiHash = '478c558ea716033cd60c03438f628dfa75694dcf6b5f6d505a2f05fd2b4f3823'
+        if (!$board -or (Get-FileHash -LiteralPath $regular).Hash -ne $uiHash -or
+            (Get-FileHash -LiteralPath $bold).Hash -ne $uiHash -or
+            (Get-FileHash -LiteralPath $mono).Hash -ne '78864a1b4d03767a44731454a6f24c6b7d6e93fb5f62932860eb02e409cd50cb' -or
+            (Get-FileHash -LiteralPath $cjk).Hash -ne '763146584cf0710223441356b4395e279021b0806c196614377a7a0174ae074a') {
+            throw 'Pages requires the reviewed fonts and accelerated RV32 build. See README.md.'
+        }
+    }
     $sys = if ($env:X64_GUEST_SYSROOT) { $env:X64_GUEST_SYSROOT } else { $tree }
     $sys = (Resolve-Path -LiteralPath $sys).Path
     $programs = @('hello.a','fault.a','fs_test.a','proc_test.a','thread_test.a','net_test.a',
@@ -122,9 +152,17 @@ function New-DesktopImage {
             Copy-Item -LiteralPath "$os\site\$name" -Destination "$stage\site"
         }
         Copy-Item -LiteralPath "$os\site\assets" -Destination "$stage\site" -Recurse
+        $pal = "$apps\PAL.A"
+        if ($pages) {
+            $boot = (Copy-Item -LiteralPath $boot -Destination build\image\bootx64.efi -PassThru).FullName
+            $pal = (Copy-Item -LiteralPath $pal -Destination build\image\pal.a -PassThru).FullName
+            ConvertTo-PublicImageFile $boot
+            ConvertTo-PublicImageFile $pal
+            Get-ChildItem -LiteralPath "$stage\apps" -File | ForEach-Object { ConvertTo-PublicImageFile $_.FullName }
+        }
         & "$os\build\tools\mkfat32.exe" build/image/disk.img 128 $stage
         if ($LASTEXITCODE) { throw 'FAT32 build failed' }
-        & build/tools/pack.exe build/image build/image/disk.img $boot "$apps\PAL.A" "$stage\apps\lin.a" "$stage\fonts\cjk.ttf" "$stage\apps\browser.a"
+        & build/tools/pack.exe build/image build/image/disk.img $boot $pal "$stage\apps\lin.a" "$stage\fonts\cjk.ttf" "$stage\apps\browser.a"
         if ($LASTEXITCODE) { throw 'Image packing failed' }
     } finally {
         $resolved = (Resolve-Path -LiteralPath $stage).Path
@@ -140,7 +178,7 @@ function New-DesktopImage {
     if ($board) { $parts += 'board' }
     foreach ($name in $parts) {
         $src = "build/image/$name.bin"
-        $dst = "dist/$name.bin.gz"
+        $dst = "$dist/$name.bin.gz"
         Compress-Asset $src $dst
         $assets[$name] = [ordered]@{
             bytes = (Get-Item -LiteralPath $src).Length
@@ -150,33 +188,43 @@ function New-DesktopImage {
     }
     $id = (Get-FileHash -LiteralPath build/image/disk.img -Algorithm SHA256).Hash.ToLowerInvariant()
     $manifest = [ordered]@{ disk = $id; assets = $assets }
-    [IO.File]::WriteAllText((Join-Path $project 'dist/image.json'),($manifest | ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
+    $json = ($manifest | ConvertTo-Json -Depth 5).Replace("`r`n","`n") + "`n"
+    [IO.File]::WriteAllText((Join-Path $project "$dist/image.json"),$json,[Text.UTF8Encoding]::new($false))
 }
 
-if ($Task -eq 'compiler' -or ($Task -eq 'all' -and $env:X64_STOCK -ne '1')) { New-CrossCompiler }
-if ($Task -in 'image','all') {
+if ($pages -or $Task -eq 'compiler' -or ($Task -eq 'all' -and $env:X64_STOCK -ne '1')) { New-CrossCompiler }
+if ($Task -in 'image','all','pages') {
     if ($env:X64_STOCK -ne '1' -and (!(Test-Path build/image/cross.bin) -or !(Test-Path build/image/native.bin))) {
         New-CrossCompiler
     }
     New-DesktopImage
 }
-if ($Task -in 'build','all','test') {
+if ($Task -in 'build','all','test','pages') {
     Invoke-Compiler build --target wasm32-none . -o build/x64.wasm
-    Invoke-Compiler build --target wasm32-none -P browser=true . -o dist/x64.wasm
-    Invoke-Compiler build --target wasm32-none panel -o dist/panel.wasm
-    Copy-Item -Path site\* -Destination dist -Force
+    Invoke-Compiler build --target wasm32-none -P browser=true . -o "$dist/x64.wasm"
+    Invoke-Compiler build --target wasm32-none panel -o "$dist/panel.wasm"
+    $static = @('index.html','mark.svg','screen.css','bridge.mjs','worker.mjs','compiler.mjs','notices.txt')
+    foreach ($file in $static) { Copy-Item -LiteralPath "site/$file" -Destination $dist -Force }
 }
 
-if ($Task -eq 'test') {
+if ($Task -in 'test','pages') {
     Invoke-Compiler test .
-    if (!(Test-Path dist/image.json)) { throw 'Run the all task once before the boot comparison.' }
+    if (!(Test-Path "$dist/image.json")) { throw 'Run the all task once before the boot comparison.' }
     $node = if ($env:X64_NODE) { $env:X64_NODE } else { 'node' }
-    $manifest = Get-Content -LiteralPath dist/image.json -Raw | ConvertFrom-Json
+    $manifest = Get-Content -LiteralPath "$dist/image.json" -Raw | ConvertFrom-Json
+    if ($pages) {
+        $expected = $static + @('panel.wasm','x64.wasm','image.json','.nojekyll')
+        $expected += $manifest.assets.psobject.Properties.Name | ForEach-Object { "$_.bin.gz" }
+        foreach ($file in Get-ChildItem -LiteralPath $dist -Force) {
+            if ($file.PSIsContainer -or $file.Name -cnotin $expected) { throw "Unexpected Pages file $($file.Name)" }
+        }
+    }
     if ($manifest.assets.board) {
         Invoke-Compiler build --target wasm32-none -P verify=true build/board -o build/board-reference.wasm
     }
-    & $node tools/verify.mjs "$osRoot\build\desktop\APPS\SCOPE.ELF"
+    & $node tools/verify.mjs "$osRoot\build\desktop\APPS\SCOPE.ELF" $dist
     if ($LASTEXITCODE) { throw 'Wasm verification failed' }
+    if ($pages) { $null = New-Item -ItemType File -Path "$dist/.nojekyll" -Force }
 }
 
 if ($Task -eq 'serve') {

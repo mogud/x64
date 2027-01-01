@@ -3,6 +3,7 @@
 body{margin:0;color:var(--ink);min-height:100dvh;background:radial-gradient(ellipse 68% 68% at 50% 44%,#142830 0%,var(--bg) 100%);display:grid;place-items:center}
 button{display:inline-flex;align-items:center;justify-content:center;gap:9px;border:0;background:none;cursor:pointer;color:inherit;font:inherit;border-radius:8px;padding:7px 10px;transition:color .15s,background .15s}
 button:hover{background:#23313e;color:white}button:active{background:#2b3a49}button:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+a{color:inherit;text-underline-offset:3px}.brand a{text-decoration:none}a:is(:hover,:focus-visible){color:var(--mint);text-decoration:underline}
 [hidden]{display:none!important}
 #machine{width:min(1280px,calc(100vw - 72px),max(840px,calc((100dvh - 162px)*1.6)));max-width:calc(100vw - 72px)}
 header,footer,nav,.brand,.spec,.shortcuts{display:flex;align-items:center}

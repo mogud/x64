@@ -11,6 +11,7 @@ fun Mime(path: String) -> String {
 		"/index.html" => "text/html; charset=utf-8"
 		"/screen.css" => "text/css; charset=utf-8"
 		"/mark.svg" => "image/svg+xml"
+		"/notices.txt" => "text/plain; charset=utf-8"
 		"/bridge.mjs" => "text/javascript"
 		"/worker.mjs" => "text/javascript"
 		"/compiler.mjs" => "text/javascript"

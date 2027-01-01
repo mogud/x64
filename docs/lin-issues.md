@@ -74,3 +74,49 @@ for (const name of ["old", "new"]) {
 ```
 
 最初没有模块解析功能时，旧版失败在 `wasm-function[1855]:0x6ff3e7`，新版生成 376,846 字节的静态库。加入 `core`、`std` 模块解析后再次对照，旧版在 `wasm-function[2020]:0x759afe` 越界，线性内存仍为 16 MiB。新版返回 `0n`。偏移与库大小随生成源码变化。旧版另一次对照在预先扩大 128 MiB 后仍然越界。初步缩小到合法源码通过词法语法分析之后，错误输入 `#` 能正常返回 LEX012。在同样的生成器里换新版工具即可通过，Chrome 实机也已运行生成物。尚未二分到具体提交，无法据此判定是宿主编译器错编还是 Wasm 生成错误。这是旧工具链的回归样本，当前版本未再复现。
+
+## X64-004 · 发布静态库时缺少源码路径映射选项
+
+2027-01-01，Windows x86_64，Lin `0.23.0-dev`（`05009ACC…`）。这是发布工具的能力缺口。默认的静态库携带 panic 诊断所需的宿主源码绝对路径，公开浏览器镜像时可能暴露构建目录。
+
+在 x64 根目录执行 `./tools/build.ps1 all` 后，对照同一份 Studio 源码。
+
+```powershell
+& $env:LIN_BIN build --strip --target x86_64-custom --static -P pal_fs=true -P pal_process=true build/studio -o build/strip.a
+Get-FileHash build/studio.a,build/strip.a
+rg -a -o '[A-Za-z]:/[^\x00]+\.lin\x00' build/strip.a --count-matches
+```
+
+编译器明确提示 `--strip/--split-debug is not applicable to x86_64-custom --static`。本机两份产物的 SHA-256 相同，各含 24 个绝对路径。调试节和运行时诊断字符串用途不同。建议提供源路径前缀映射选项，使运行时诊断保留相对模块名和行号，也方便复现构建。
+
+`./tools/build.ps1 pages` 在打包前仅替换暂存副本中的已知路径前缀，保持字节长度不变。原始 LinOS 文件和本地预览不受影响。
+
+## X64-005 · 相同源码的 Wasm 增量构建产物不稳定
+
+2027-01-01，Windows x86_64，Lin `0.23.0-dev`（`05009ACC…`），源码树 `726a01d`。两次运行发布构建时，磁盘及其他模块一致，只有交叉编译器和清单中对应的长度、摘要变化。以下对照直接使用生成好的目录，不再运行源码生成器。
+
+```powershell
+./tools/build.ps1 compiler
+foreach ($n in 1..4) {
+    & $env:LIN_BIN build --target wasm32-none build/cross -o "build/cross-cached-$n.wasm"
+    Get-FileHash "build/cross-cached-$n.wasm"
+}
+foreach ($n in 1..4) {
+    & $env:LIN_BIN build --no-cache --target wasm32-none build/cross -o "build/cross-compare-$n.wasm"
+    Get-FileHash "build/cross-compare-$n.wasm"
+}
+```
+
+构建前后核对了 252 个输入文件的摘要。结果间歇变化。另用新的空目录作为 `LIN_CACHE_DIR`，连续三次都得到了 B。
+
+| 产物 | 字节数 | SHA-256 |
+| --- | ---: | --- |
+| A | 9,576,347 | `af2819a46aacf3477947a00ac3b6ecfd3029dae6fa6f1e700bdfc8f55119029d` |
+| B | 9,574,882 | `12f5bde21c9ff7a75b4169066292398b0088b82909072ffcb422c002953c9f76` |
+| C | 9,589,219 | `111cbe2c7bf4d62dafc3c8c259e82c8719ac8b32e74c1b1c844e6029957b2348` |
+
+默认四次依次得到 A、A、B、A，禁用缓存四次均为 C。固定输出到同一个 `build/cross-warm.wasm`，默认连续六次得到 A、A、B、B、A、B。
+
+A 和 B 的 Global、Code、Data 段有差异。在 2,056 个函数体中，有 235 个内容不同，其中 55 个长度也不同。两份均通过多文件构建、导入、错误诊断和回退测试。现有证据只能说明产物无法稳定复现，尚未发现语义错误，也未定位到具体缓存步骤。
+
+暂时只在生成 `cross.bin` 的步骤传 `--no-cache`。浏览器仍对每个下载的模块校验完整的 SHA-256。

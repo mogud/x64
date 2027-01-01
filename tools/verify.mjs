@@ -8,11 +8,12 @@ import { gunzipSync } from 'node:zlib'
 const program = new WebAssembly.Module(readFileSync('build/x64.wasm'))
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 const MiB = 1024 * 1024
-const manifest = JSON.parse(readFileSync('dist/image.json'))
+const dist = process.argv[3] ?? 'dist'
+const manifest = JSON.parse(readFileSync(dist + '/image.json'))
 const parts = ['desktop', 'compiler', 'typeface', 'browser']
 const assets = {}
 for (const [name, item] of Object.entries(manifest.assets)) {
-  const compressed = readFileSync('dist/' + name + '.bin.gz')
+  const compressed = readFileSync(dist + '/' + name + '.bin.gz')
   const data = gunzipSync(compressed)
   assert.equal(compressed.byteLength, item.download, name)
   assert.equal(data.byteLength, item.bytes, name)
