@@ -1,0 +1,45 @@
+{
+  "disk": "b93a65340e8022ca9ca0ed9213c69c0c9481df633afe1ab6e1089cd8dba9cbce",
+  "assets": {
+    "desktop": {
+      "bytes": 17692049,
+      "download": 3661517,
+      "sha256": "4a53d8049dd276f8ec141ea5740345837e3b61525bd369826047d145ebb32eb8"
+    },
+    "compiler": {
+      "bytes": 21651456,
+      "download": 4895547,
+      "sha256": "18c51e2e0655b5e965b1c816445b228d7ddf335586e9889286124f45a914affb"
+    },
+    "typeface": {
+      "bytes": 17768448,
+      "download": 11331752,
+      "sha256": "2238e405d3806d35cded48564023eb1710e7483511187c0423decc9e54eacd12"
+    },
+    "browser": {
+      "bytes": 2203648,
+      "download": 498885,
+      "sha256": "1dc49c3230e52fd9cb050bec18400140b5181a356e3c2de5924cbcc991ccd4b7"
+    },
+    "cross": {
+      "bytes": 9574882,
+      "download": 2691715,
+      "sha256": "12f5bde21c9ff7a75b4169066292398b0088b82909072ffcb422c002953c9f76"
+    },
+    "native": {
+      "bytes": 1902677,
+      "download": 659574,
+      "sha256": "e70d687cf35638cf0d7f15c0d384c50b72bb8d241142e4551e758721d2bb4618"
+    },
+    "codec": {
+      "bytes": 105602,
+      "download": 31248,
+      "sha256": "8ea38e7b7e0efba4420abbfab90c6d644f0c7600044a346d26cd7104832c1e9d"
+    },
+    "board": {
+      "bytes": 92527,
+      "download": 28920,
+      "sha256": "256f9a1cd8c912c67cddbb61426e453bb3d19964abd33412436770841e3c7c48"
+    }
+  }
+}

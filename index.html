@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#0b1017">
+  <title>x64 · 在浏览器里运行 LinOS</title>
+  <meta name="description" content="用 Lin 编写的 x86-64 模拟器。启动 LinOS，按 F5 编译运行 Lin，或打开 LinScope 体验 RISC-V。">
+  <link href="./mark.svg" rel="icon">
+  <link href="./screen.css" rel="stylesheet">
+</head>
+<body>
+  <main id="machine">
+    <header>
+      <div class="brand"><img width="32" height="32" src="mark.svg" alt=""><h1><a href="https://github.com/mogud/x64" target="_blank" rel="noopener" aria-label="x64 的 GitHub 仓库">x64</a></h1><i>/</i><span><a href="https://github.com/mogud/linos" target="_blank" rel="noopener" aria-label="LinOS 的 GitHub 仓库">LinOS</a></span></div>
+      <nav aria-label="虚拟机">
+        <button id="status" aria-label="运行状态" aria-controls="panel"><span></span><b id="state" aria-live="polite">正在启动</b></button>
+        <div class="rule"></div>
+        <button id="pause" title="暂停" aria-label="暂停"><svg viewBox="0 0 24 24"><path d="M8 5v14M16 5v14" stroke-width="3"/></svg></button>
+        <button id="restart" title="重新启动" aria-label="重新启动"><svg viewBox="0 0 24 24"><path d="M3.5 10a8.5 8.5 0 1 1 1.9 8M3.5 4.5V10H9"/></svg></button>
+        <button id="full" title="全屏" aria-label="全屏"><svg viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/></svg></button>
+      </nav>
+    </header>
+    <section class="screen" aria-label="LinOS 虚拟机">
+      <canvas id="screen" width="1280" height="800" tabindex="0" aria-label="LinOS 桌面，点击后使用键盘"></canvas>
+      <div id="cover" role="status"><img src="mark.svg" width="44" height="44" alt=""><strong id="message">正在启动 LinOS</strong><progress id="progress"></progress></div>
+      <div id="notice" role="status" hidden></div>
+    </section>
+    <footer>
+      <div class="shortcuts">
+        <button id="execute" title="向当前窗口发送 F5"><kbd>F5</kbd>编译运行</button>
+        <button id="terminal"><kbd>F1</kbd>终端</button>
+        <button id="menu"><kbd>F2</kbd>菜单</button>
+        <button id="save"><kbd>Ctrl S</kbd>保存</button>
+        <button id="help"><svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2.5"/><path d="M6 9h.1m4 0h.1m3.9 0h.1m4 0h.1M6 12.2h.1m4 0h.1m3.9 0h.1m4 0h.1M8 15.4h8"/></svg>快捷键</button>
+      </div>
+      <div class="spec"><span id="spec">x86-64</span><i>·</i><span>512 MiB</span><i>·</i><span id="engine">Wasm</span></div>
+    </footer>
+  </main>
+  <dialog id="panel" aria-labelledby="diagnostics">
+    <form method="dialog"><h2 id="diagnostics">运行状态</h2><button aria-label="关闭">×</button></form>
+    <dl>
+      <div><dt>指令吞吐</dt><dd id="rate">—</dd></div>
+      <div><dt>加速执行占比</dt><dd id="share">—</dd></div>
+      <div><dt>已编译代码段</dt><dd id="traces">—</dd></div>
+      <div><dt>画面更新</dt><dd id="frames">—</dd></div>
+    </dl>
+    <p class="small">空闲时 CPU 休眠，画面仅在有变化时更新。</p>
+    <div class="storage"><span>本地磁盘</span><span id="storage">正在连接</span></div>
+    <div class="storage"><span>F5 编译</span><span id="backend">正在连接</span></div>
+    <h3>串口日志</h3><pre id="log"></pre>
+    <p class="small"><a href="./notices.txt" target="_blank" rel="noopener">镜像来源与开源许可</a></p>
+  </dialog>
+  <dialog id="guide" aria-labelledby="how">
+    <form method="dialog"><h2 id="how">键盘与鼠标</h2><button aria-label="关闭">×</button></form>
+    <p>点击桌面后，键盘输入会发送给 LinOS。按 <kbd>Shift Esc</kbd> 释放键盘。</p>
+    <p>系统快捷键可能被宿主拦截。也可以点下面的按钮发送。</p>
+    <div class="chords">
+      <button id="run"><span>编译运行</span><kbd>F5</kbd></button>
+      <button id="switch"><span>切换窗口</span><kbd>Alt Tab</kbd></button>
+      <button id="tasks"><span>任务管理</span><kbd>Ctrl Esc</kbd></button>
+      <button id="closeWindow"><span>关闭窗口</span><kbd>Alt F4</kbd></button>
+    </div>
+    <p class="small">在编辑器里按 F5 运行当前项目。终端输入 <kbd>help</kbd> 查看命令。虚拟机默认离线，磁盘状态可在右上角查看。</p>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="ask">
+    <h2 id="ask">重新启动 LinOS？</h2>
+    <p>当前程序将关闭，未保存的编辑会丢失。已保存到浏览器的文件会保留，临时会话的改动会丢失。</p>
+    <form method="dialog" class="decide"><button>取消</button><button id="reboot" class="primary">重新启动</button></form>
+  </dialog>
+  <script type="module" src="./bridge.mjs"></script>
+</body>
+</html>
