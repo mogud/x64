@@ -1,0 +1,174 @@
+// Pack a clean FAT32 disk and two EFI boot files. Large contiguous
+// resources become optional ranges of the same disk.
+import std.fs
+import std.os
+
+const PAGE = 4096
+
+fun Load(path: String) -> List[U8] {
+	match fs.ReadBytes(path) {
+		.Ok(data) => data
+		.Err(e) => {
+			Println(path + " " + e.ToString())
+			os.Exit(1)
+			List[U8].WithCapacity(0)
+		}
+	}
+}
+
+fun Save(path: String, data: List[U8], start: I64, size: I64) {
+	match fs.WriteBytes(path, data[start..start + size]) {
+		.Ok(_) => Println(path + " " + size.ToString() + " bytes")
+		.Err(e) => {
+			Println(e.ToString())
+			os.Exit(1)
+		}
+	}
+}
+
+fun Word(out: List[U8], v: I64) {
+	out.Push(v as U8)
+	out.Push((v >> 8) as U8)
+	out.Push((v >> 16) as U8)
+	out.Push((v >> 24) as U8)
+}
+
+fun Append(out: List[U8], src: List[U8], start: I64, n: I64) {
+	var i = 0
+	for i < n {
+		out.Push(src[start + i])
+		i += 1
+	}
+}
+
+fun Locate(disk: List[U8], data: List[U8]) -> I64 {
+	if data.Len() < 2 * PAGE {
+		return -1
+	}
+	var pos = 0
+	for pos + data.Len() <= disk.Len() {
+		if disk[pos] == data[0] && disk[pos + 12] == data[12] && disk[pos + 32] == data[32] {
+			var i = 0
+			for i < data.Len() && disk[pos + i] == data[i] {
+				i += 1
+			}
+			if i == data.Len() {
+				return pos
+			}
+		}
+		pos += 512
+	}
+	-1
+}
+
+fun Layer(out: List[U8], disk: List[U8], path: String, filename: String) {
+	let data = Load(path)
+	let pos = Locate(disk, data)
+	if pos < 0 {
+		Println("No contiguous extent for " + path)
+		os.Exit(1)
+		return
+	}
+	// Both partial pages stay in the base so adjacent files are
+	// independent of lazy loads and persistent writes.
+	let first = pos + PAGE - 1 & -PAGE
+	let end = pos + data.Len() & -PAGE
+	Word(out, first)
+	Word(out, end - first)
+	Save(filename, disk, first, end - first)
+	var at = first
+	for at < end {
+		disk[at] = 0u8
+		at += 1
+	}
+}
+
+fun IncludePage(disk: List[U8], pos: I64) -> Bool {
+	var i = 0
+	for i < PAGE {
+		if disk[pos + i] != 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+// LinOS art uses the default master of the Windows Noto SC variable
+// font. Its Hairline coverage is too light at 16 px. Increase stem
+// coverage for the generated UI glyphs only, keeping metrics unchanged.
+fun AdjustLabels(path: String) {
+	let data = Load(path)
+	if data.Len() < 8 || data[0] != 76u8 || data[1] != 85u8 || data[2] != 1u8 ||
+			data.Len() != 8 + 580 * (data[4] as I64 + 256 * data[5] as I64) {
+		os.Exit(1)
+		return
+	}
+	var start = 8 + 412 * 580
+	for start < data.Len() {
+		// Descend so the left and upper neighbours are still original.
+		var i = 575
+		for i >= 0 {
+			let at = start + 4 + i
+			let base = data[at] as I64
+			let prev = if i % 24 == 0 { 0 } else { data[at - 1] as I64 }
+			let up = if i < 24 { 0 } else { data[at - 24] as I64 }
+			let coverage = (base * 13 + prev * 4 + up * 4) / 8
+			data[at] = (if coverage > 255 { 255 } else { coverage }) as U8
+			i -= 1
+		}
+		start += 580
+	}
+	Save(path, data, 0, data.Len())
+}
+
+pub fun Main() {
+	let args = os.Args()
+	if args.Len() == 3 && args[1] == "labels" {
+		AdjustLabels(args[2])
+		return
+	}
+	if args.Len() != 8 {
+		Println("pack out-dir disk.img bootx64.efi pal.a lin.a cjk.ttf browser.a")
+		os.Exit(2)
+		return
+	}
+	let dir = args[1] + "/"
+	let disk = Load(args[2])
+	let kernel = Load(args[3])
+	let pal = Load(args[4])
+	if disk.Len() != 128 * 1048576 || kernel.Len() > 6 * 1048576 || pal.Len() > 2 * 1048576 {
+		Println("Unexpected image size")
+		os.Exit(1)
+		return
+	}
+	let out = List[U8].WithCapacity(32 * 1048576)
+	Word(out, 0x49343658) // X64I
+	Word(out, 1)
+	Word(out, disk.Len())
+	Word(out, kernel.Len())
+	Word(out, pal.Len())
+	Word(out, 3)
+	Layer(out, disk, args[5], dir + "compiler.bin")
+	Layer(out, disk, args[6], dir + "typeface.bin")
+	Layer(out, disk, args[7], dir + "browser.bin")
+	Append(out, kernel, 0, kernel.Len())
+	Append(out, pal, 0, pal.Len())
+	var pos = 0
+	for pos < disk.Len() {
+		if !IncludePage(disk, pos) {
+			pos += PAGE
+			continue
+		}
+		let start = pos
+		for pos < disk.Len() && IncludePage(disk, pos) {
+			pos += PAGE
+		}
+		Word(out, start)
+		Word(out, pos - start)
+		Append(out, disk, start, pos - start)
+	}
+	Word(out, 0)
+	Word(out, 0)
+	Save(dir + "desktop.bin", out, 0, out.Len())
+}

@@ -1,0 +1,267 @@
+@file:Unsafe
+
+// Separate, small browser-facing Lin module. The DOM and the CPU never
+// share a thread. The ESM adapter forwards browser events and effects.
+@Extern("effect")
+fun Host(a: *U8, an: I32, b: *U8, bn: I32)
+
+@Extern("key")
+fun SendKey(code: I32)
+
+@Extern("pointer")
+fun SendPointer(x: I32, y: I32, b: I32, wheel: I32)
+
+unsafe var input: Array[U8, 128] = Array.Zero()
+unsafe var held: Array[U8, 256] = Array.Zero()
+unsafe var px: I32 = 0
+unsafe var py: I32 = 0
+unsafe var buttons: I32 = 0
+unsafe var ready: Bool = false
+unsafe var paused: Bool = false
+unsafe var stopped: Bool = false
+unsafe var loading: Bool = true
+unsafe var background: Bool = false
+
+pub fun Main() {}
+
+@Export("input")
+pub fun Input() -> I64 {
+	&input[0] as I64
+}
+
+fun Read(n: I32) -> String {
+	let sb = StringBuilder.New()
+	var i = 0
+	for i < n as I64 && i < 128 {
+		sb.AppendByte(input[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun Tell(key: String, value: String) {
+	fixed (key, value) {
+		Host(key.AsPtr(), key.Len() as I32, value.AsPtr(), value.Len() as I32)
+	}
+}
+
+fun Active() -> Bool {
+	ready && !paused && !stopped && !background
+}
+
+fun Send(code: I32, down: Bool) {
+	if code < 1 || code > 255 {
+		return
+	}
+	if code >= 128 {
+		SendKey(224i32)
+	}
+	let k = code & 127i32
+	SendKey(if down { k } else { k | 128i32 })
+	held[code as I64] = if down { 1u8 } else { 0u8 }
+}
+
+@Export("release")
+pub fun Release() {
+	var i = 1
+	for i < 256 {
+		if held[i] != 0u8 {
+			Send(i as I32, false)
+		}
+		i += 1
+	}
+	if buttons != 0i32 {
+		buttons = 0i32
+		SendPointer(px, py, buttons, 0i32)
+	}
+}
+
+@Export("keyboard")
+pub fun Keyboard(n: I32, down: I32, shift: I32) -> I32 {
+	if !Active() {
+		return 0i32
+	}
+	let k = Scan(Read(n))
+	if k == 0i32 {
+		return 0i32
+	}
+	if k == 1i32 && shift != 0i32 && down != 0i32 {
+		Release()
+		Tell("blur", "")
+		return 1i32
+	}
+	if down != 0i32 || held[k as I64] != 0u8 {
+		Send(k, down != 0i32)
+	}
+	1i32
+}
+
+fun Coord(pos: I32, size: I32, extent: I32) -> I32 {
+	if pos <= 0i32 {
+		return 0i32
+	}
+	if pos >= size {
+		return extent - 1i32
+	}
+	(pos as I64 * extent as I64 / size as I64) as I32
+}
+
+@Export("move")
+pub fun Move(x: I32, y: I32, w: I32, h: I32, b: I32, wheel: I32) {
+	if !Active() || w <= 0i32 || h <= 0i32 {
+		return
+	}
+	px = Coord(x, w, 1280i32)
+	py = Coord(y, h, 800i32)
+	buttons = b & 7i32
+	SendPointer(px, py, buttons, wheel)
+}
+
+fun Shortcut(mod: I32, scan: I32) {
+	if !Active() {
+		return
+	}
+	Tell("focus", "")
+	if mod > 0i32 {
+		Send(mod, true)
+	}
+	Send(scan, true)
+	Send(scan, false)
+	if mod > 0i32 {
+		Send(mod, false)
+	}
+}
+
+fun State() {
+	if stopped {
+		return
+	}
+	if paused {
+		Tell("state", "paused")
+		Tell("caption", "已暂停")
+		Tell("cover", "继续运行")
+	} else if ready {
+		Tell("cover", "")
+		Tell("state", "running")
+		Tell("caption", if loading { "加载中" } else { "运行中" })
+	} else {
+		Tell("state", "booting")
+		Tell("caption", "正在启动")
+		Tell("cover", "正在启动 LinOS")
+	}
+}
+
+fun Pause(value: Bool) {
+	if !ready || stopped || value == paused {
+		return
+	}
+	Release()
+	paused = value
+	State()
+	Tell("worker", if paused || background {
+		"pause"
+	} else {
+		"resume"
+	})
+	if !paused {
+		Tell("focus", "")
+	}
+}
+
+@Export("action")
+pub fun Action(n: I32) {
+	let name = Read(n)
+	match name {
+		"pause" => Pause(!paused)
+		"cover" => {
+			if stopped {
+				Tell("dialog", "panel")
+			} else {
+				Pause(false)
+			}
+		}
+		"terminal" => Shortcut(0i32, 59i32)
+		"menu" => Shortcut(0i32, 60i32)
+		"save" => Shortcut(29i32, 31i32)
+		"execute" => Shortcut(0i32, 63i32)
+		"run" => Shortcut(0i32, 63i32)
+		"switch" => Shortcut(56i32, 15i32)
+		"tasks" => Shortcut(29i32, 1i32)
+		"closeWindow" => Shortcut(56i32, 62i32)
+		"status" => Tell("dialog", "panel")
+		"help" => Tell("dialog", "guide")
+		"restart" => Tell("dialog", "confirm")
+		"reboot" => {
+			Release()
+			if stopped {
+				Tell("restart", "")
+			} else {
+				Tell("worker", "close")
+			}
+		}
+		"full" => Tell("fullscreen", "")
+		"hidden" => {
+			Release()
+			background = true
+			Tell("worker", "pause")
+		}
+		"visible" => {
+			background = false
+			if !paused && !stopped {
+				Tell("worker", "resume")
+			}
+		}
+		"reset" => {
+			Release()
+			Tell("notice", "")
+			ready = false
+			paused = false
+			stopped = false
+			loading = true
+			State()
+		}
+		"loaded" => {
+			loading = false
+			Tell("notice", "")
+			State()
+		}
+		"building" => Tell("notice", "正在编译 Lin 程序")
+		"processing" => Tell("notice", "正在解码页面图片")
+		"desktop" => Tell("cover", "正在载入 LinOS")
+		"compiler" => {
+			loading = true
+			State()
+			Tell("notice", "正在载入 Lin 编译器")
+		}
+		"typeface" => {
+			loading = true
+			State()
+			Tell("notice", "正在载入浏览器字体")
+		}
+		"browser" => {
+			loading = true
+			State()
+			Tell("notice", "正在载入浏览器")
+		}
+		"ready" => {
+			if !ready && !stopped {
+				ready = true
+				State()
+				Tell("focus", "")
+			}
+		}
+		"off" => {
+			stopped = true
+			Tell("state", "stopped")
+			Tell("caption", "已关机")
+			Tell("cover", "LinOS 已关机，可从右上角重新启动")
+		}
+		"error" => {
+			stopped = true
+			Tell("state", "error")
+			Tell("caption", "运行中断")
+			Tell("cover", "运行中断，点击状态查看日志")
+		}
+		_ => {}
+	}
+}

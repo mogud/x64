@@ -1,0 +1,242 @@
+@file:Unsafe
+
+// Direct long-mode boot, with just the EFI services consumed by LinOS.
+// Low 32 MiB are reserved for firmware, framebuffer, stack and the EFI
+// image. The guest gets the remainder as conventional memory.
+const KERNEL = 0x1000000
+const FREE_START = 0x2000000
+const SYSTEM_TABLE = 0x10000
+const SERVICES = 0x11000
+const GOP = 0x12000
+const VOLUME = 0x13000
+const FILE = 0x14000
+const STUB = 0xE0000
+const EFI_ACTIVE = 110
+const EFI_ALLOC = 111
+const EFI_POS = 112
+const EFI_SIZE = 113
+const EFI_FAILURE: I64 = 0x8000000000000000u64 as I64
+
+fun Relocate(pe: *U8, image: I64) -> Bool {
+	let opt = pe + 24
+	let old = Raw(opt + 24, 8)
+	let delta = KERNEL - old
+	if delta == 0 {
+		return true
+	}
+	if Raw(opt + 108, 4) < 6 {
+		return false
+	}
+	var at = Raw(opt + 152, 4)
+	let length = Raw(opt + 156, 4)
+	if length < 8 || !Inside(at, length, image) {
+		return false
+	}
+	let end = at + length
+	let base = ram + KERNEL
+	for at < end {
+		if at + 8 > end {
+			return false
+		}
+		let page = Raw(base + at, 4)
+		let size = Raw(base + at + 4, 4)
+		if size < 8 || size % 2 != 0 || at + size > end {
+			return false
+		}
+		var pos = at + 8
+		for pos < at + size {
+			let entry = Raw(base + pos, 2)
+			let ty = entry >> 12
+			if ty == 10 {
+				let offset = page + (entry & 4095)
+				if !Inside(offset, 8, image) {
+					return false
+				}
+				PutRaw(base + offset, 8, Raw(base + offset, 8) + delta)
+			} else if ty != 0 {
+				return false
+			}
+			pos += 2
+		}
+		at += size
+	}
+	true
+}
+
+fun LoadImage(n: I64) -> I64 {
+	if n < 256 || n > 6 * MB || Raw(rom, 2) != 0x5A4D {
+		return -1
+	}
+	let off = Raw(rom + 60, 4)
+	if !Inside(off, 184, n) {
+		return -2
+	}
+	let pe = rom + off
+	if Raw(pe, 4) != 0x4550 || Raw(pe + 4, 2) != 0x8664 || Raw(pe + 24, 2) != 0x20B {
+		return -3
+	}
+	let sections = Raw(pe + 6, 2)
+	let opt = Raw(pe + 20, 2)
+	let entry = Raw(pe + 40, 4)
+	let image = Raw(pe + 80, 4)
+	let hdr = Raw(pe + 84, 4)
+	if sections < 1 || sections > 96 || opt < 160 || !Inside(off + 24 + opt, sections * 40, n) {
+		return -4
+	}
+	if image > 8 * MB || hdr > n || hdr > image || entry >= image {
+		return -5
+	}
+	let base = ram + KERNEL
+	FillBytes(base, 0i32, image)
+	CopyBytes(base, rom, hdr)
+	var i = 0
+	for i < sections {
+		let s = pe + 24 + opt + i * 40
+		let dest = Raw(s + 12, 4)
+		let bytes = Raw(s + 16, 4)
+		let src = Raw(s + 20, 4)
+		if !Inside(dest, bytes, image) || !Inside(src, bytes, n) {
+			return -6
+		}
+		if bytes != 0 {
+			CopyBytes(base + dest, rom + src, bytes)
+		}
+		i += 1
+	}
+	if !Relocate(pe, image) {
+		return -7
+	}
+	KERNEL + entry
+}
+
+fun Service(base: I64, offset: I64, id: I64) {
+	PutRaw(ram + base + offset, 8, STUB + id * 16)
+}
+
+@Export("boot")
+pub fun Boot(size: I64, pal: I64) -> I64 {
+	if r as I64 == 0 || pal < 1 || pal > 2 * MB || r[COUNT] != 0 {
+		return -8
+	}
+	let entry = LoadImage(size)
+	if entry < 0 {
+		return entry
+	}
+	r[IP] = entry
+	r[SP] = KERNEL - 40
+	r[CX] = 1
+	r[DX] = SYSTEM_TABLE
+	r[EFI_ACTIVE] = 1
+	r[EFI_SIZE] = pal
+	r[EFI_ALLOC] = KERNEL + 8 * MB
+	r[MASTER] = 255
+	r[SLAVE] = 255
+	PutRaw(ram + SYSTEM_TABLE + 96, 8, SERVICES)
+	Service(SERVICES, 256, 1) // SetWatchdogTimer
+	Service(SERVICES, 320, 2) // LocateProtocol
+	Service(SERVICES, 152, 3) // HandleProtocol
+	Service(SERVICES, 40, 4) // AllocatePages
+	Service(SERVICES, 48, 5) // FreePages
+	Service(SERVICES, 56, 6) // GetMemoryMap
+	Service(SERVICES, 232, 7) // ExitBootServices
+	Service(VOLUME, 8, 8) // OpenVolume
+	Service(FILE, 8, 9) // Open
+	Service(FILE, 16, 10) // Close
+	Service(FILE, 32, 11) // Read
+	Service(FILE, 48, 12) // GetPosition
+	Service(FILE, 56, 13) // SetPosition
+	PutRaw(ram + VOLUME + 256 + 24, 8, 2)
+	let mode = GOP + 256
+	let info = mode + 256
+	PutRaw(ram + GOP + 24, 8, mode)
+	PutRaw(ram + mode + 8, 8, info)
+	PutRaw(ram + mode + 24, 8, FB)
+	PutRaw(ram + mode + 32, 8, FB_BYTES)
+	PutRaw(ram + info + 4, 4, FB_WIDTH)
+	PutRaw(ram + info + 8, 4, FB_HEIGHT)
+	PutRaw(ram + info + 12, 4, 1)
+	PutRaw(ram + info + 32, 4, FB_WIDTH)
+	0
+}
+
+fun FirmwareCall(id: I64) -> I64 {
+	let a = r[CX]
+	let b = r[DX]
+	let c = r[8]
+	let d = r[9]
+	if id == 2 {
+		if Read(a, 4) != 0x9042A9DE {
+			return EFI_FAILURE + 14
+		}
+		Write(c, 8, GOP)
+	} else if id == 3 {
+		if a == 1 {
+			Write(c, 8, VOLUME + 256)
+		} else if a == 2 {
+			Write(c, 8, VOLUME)
+		} else {
+			return EFI_FAILURE + 14
+		}
+	} else if id == 4 {
+		if c <= 0 || c > (FREE_START - r[EFI_ALLOC]) / PAGE {
+			return EFI_FAILURE + 9
+		}
+		Write(d, 8, r[EFI_ALLOC])
+		r[EFI_ALLOC] += c * PAGE
+	} else if id == 6 {
+		if Read(a, 8) < 80 {
+			return EFI_FAILURE + 5
+		}
+		Write(a, 8, 80)
+		Write(c, 8, 1)
+		Write(d, 8, 40)
+		Write(Read(r[SP] + 40, 8), 4, 1)
+		Write(b, 4, 2)
+		Write(b + 8, 8, 0)
+		Write(b + 24, 8, FREE_START / PAGE)
+		Write(b + 40, 4, 7)
+		Write(b + 48, 8, FREE_START)
+		Write(b + 64, 8, (ramSize - FREE_START) / PAGE)
+	} else if id == 7 {
+		r[EFI_ACTIVE] = 0
+	} else if id == 8 {
+		Write(b, 8, FILE)
+	} else if id == 9 {
+		// The ESP supplies PAL.A. Other applications live on the block drive.
+		let path = #"\APPS\PAL.A"#
+		var i = 0
+		for i < path.Len() {
+			if Read(c + 2 * i, 2) != path.ByteAt(i) as I64 {
+				return EFI_FAILURE + 14
+			}
+			i += 1
+		}
+		if Read(c + i * 2, 2) != 0 {
+			return EFI_FAILURE + 14
+		}
+		Write(b, 8, FILE)
+		r[EFI_POS] = 0
+	} else if id == 11 {
+		var n = Read(b, 8)
+		if n > r[EFI_SIZE] - r[EFI_POS] {
+			n = r[EFI_SIZE] - r[EFI_POS]
+		}
+		if !Inside(c, n, ramSize) {
+			return EFI_FAILURE + 2
+		}
+		CopyBytes(ram + c, rom + 6 * MB + r[EFI_POS], n)
+		WrittenRange(c, n)
+		r[EFI_POS] += n
+		Write(b, 8, n)
+	} else if id == 12 {
+		Write(b, 8, r[EFI_POS])
+	} else if id == 13 {
+		if b > r[EFI_SIZE] || b < -1 {
+			return EFI_FAILURE + 2
+		}
+		r[EFI_POS] = if b == -1 { r[EFI_SIZE] } else { b }
+	} else if id != 1 && id != 5 && id != 10 {
+		return EFI_FAILURE + 3
+	}
+	0
+}

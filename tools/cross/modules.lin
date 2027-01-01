@@ -1,0 +1,102 @@
+import core.embed
+import syntax
+import sem
+
+// Only the build's own Lin source tree is embedded. Guest paths are
+// module names, never host file names or URLs.
+@Embed("sources")
+const SYS: embed.Fs
+
+fun ImportModule(files: List[syntax.FileNode], path: String, alias: String) -> Bool {
+	let core = path.StartsWith("core.")
+	let pkg = if core { "core" } else { "std" }
+	let prefix = pkg + "/" + path.Slice(pkg.Len() + 1, path.Len()) + "/"
+	var exists = false
+	var index = 0
+	for index < SYS.Len() {
+		let entry = SYS.PathBytesAt(index)
+		index += 1
+		let name = match entry {
+			.Some(b) => String.FromBytes(b)
+			.None => return false
+		}
+		if !name.StartsWith(prefix) || !name.EndsWith(".lin") {
+			continue
+		}
+		exists = true
+		let text = SYS.GetString(name) ?? ""
+		let parsed = syntax.ParseSource(text)
+		if parsed.errors.Len() != 0 {
+			return false
+		}
+		var file = parsed.file
+		if !sem.MatchesWhenAttrs(file.fileAttrs, "custom", "x86_64") {
+			continue
+		}
+		file.modAlias = alias
+		file.pkgName = pkg
+		file.sourcePath = name
+		files.Push(file)
+	}
+	exists
+}
+
+// Resolve transitive imports with one alias per module. Fall back to the
+// full guest toolchain for package dependencies and unsupported layouts.
+fun ResolveModules(files: List[syntax.FileNode]) -> Bool {
+	let byName: Map[String, String] = [:]
+	let byPath: Map[String, String] = [:]
+	var i = 0
+	for i < files.Len() {
+		let file = files[i]
+		i += 1
+		let oldNames: List[String] = []
+		let newNames: List[String] = []
+		for d in file.decls {
+			match *d {
+				.Import(attrs, vis, path, alias, syms, aliases) => {
+					if path == "core.prelude" || path == "std.prelude" {
+						continue
+					}
+					if !path.StartsWith("core.") && !path.StartsWith("std.") {
+						return false
+					}
+					let base = if path.StartsWith("core.") { 5 } else { 4 }
+					let local = if alias != "" {
+						alias
+					} else {
+						path.Slice(base, path.Len())
+					}
+					var name = byPath.GetOr(path, local)
+					if !byPath.Has(path) {
+						if byName.Has(name) {
+							name = "__x64_module_" + byPath.Len().ToString()
+						}
+						if byName.Has(name) || !ImportModule(files, path, name) {
+							return false
+						}
+						byName.Set(name, path)
+						byPath.Set(path, name)
+					}
+					if local != name {
+						*d = syntax.DeclNode.Import(attrs, vis, path, name, syms, aliases)
+						oldNames.Push(local)
+						newNames.Push(name)
+					}
+				}
+				_ => {}
+			}
+		}
+		var j = 0
+		for j < oldNames.Len() {
+			syntax.RewriteFileImportAlias(file, oldNames[j], "__x64_tmp_" + j.ToString())
+			j += 1
+		}
+		j = 0
+		for j < newNames.Len() {
+			syntax.RewriteFileImportAlias(file, "__x64_tmp_" + j.ToString(), newNames[j])
+			j += 1
+		}
+	}
+	true
+}

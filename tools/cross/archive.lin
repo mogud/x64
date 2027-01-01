@@ -1,0 +1,88 @@
+// Adapter to the in-memory stages of the local Lin x86-64 backend.
+// Emit the same ELF64 relocatable archive and PAL entry points as
+// lin build --target x86_64-custom --static.
+import ir
+import target
+import backend.natcore
+import backend.linker
+
+pub fun Archive(user: ^ir.IrProgram, rt: ^ir.IrProgram) -> List[U8] {
+	let spec = target.NewTargetSpec(.X86_64, .Custom)
+	var lk = NatLinker.NewForSpec(spec)
+	let imports: List[String] = [
+		"memset", "memcpy", "memmove", "memcmp", "lin_custom_snprintf", "lin_custom_printf",
+	]
+	for name in imports {
+		lk.preDefinedSyms.Add(name)
+	}
+	let roots: List[String] = [
+		"lin_panic", "lin_gc_shutdown", "lin_gc_inhibit_set", "lin_nat_longjmp",
+		"lin_custom_vsnprintf", "lin_custom_vprintf", "lin_panic_dump_backtrace",
+		"__lin_user_tls_init",
+	]
+	let live = ir.ComputeIrReachable(user, .Some(rt), [], roots)
+	lk.hasReach = true
+	lk.reachFuncs = live.funcs
+	lk.reachGlobals = live.globals
+	lk.reachVtables = live.vtables
+	natcore.CheckDuplicateIrSymbols(rt, user, true, user.errors)
+	for fn in rt.funcs {
+		if live.funcs.Has(fn.name) {
+			lk.allFuncs.Set(fn.name, fn)
+		}
+	}
+	var entry = ""
+	var returns = false
+	for fn in user.funcs {
+		if live.funcs.Has(fn.name) {
+			lk.allFuncs.Set(fn.name, fn)
+		}
+		if fn.isExport {
+			lk.exportSyms.Push(fn.name)
+			if fn.isWeak {
+				lk.weakSyms.Add(fn.name)
+			}
+		}
+		if fn.isEntryMain {
+			entry = fn.name
+			returns = match fn.retKind {
+				.Void => false
+				_ => true
+			}
+		}
+	}
+	lk.panicHandlerSym = user.panicHandlerSym
+	lk.exportSyms.Push("lin_rt_init")
+	lk.exportSyms.Push("lin_rt_shutdown")
+	if entry != "" {
+		lk.exportSyms.Push("lin_main")
+	}
+	lk.ComputeCanTriggerGc()
+	lk.ComputeRegPairRetFuncs(user, rt, true)
+	lk.EmitNativeCoreStubs(entry, returns)
+	lk.EmitProgramDataAndFuncs(rt)
+	lk.EmitProgramDataAndFuncs(user)
+	lk.EmitDeferredBssGlobals()
+	lk.EmitStackMapTables()
+	var obj = natcore.NatLinkInput{
+		target: lk.target
+		code: lk.assem.code
+		relocs: lk.assem.relocs
+		rdata: lk.rdata
+		data: lk.data
+		fnAddrs: lk.fnAddrs
+		rdataAddrs: lk.rdataAddrs
+		dataAddrs: lk.dataAddrs
+		externLibs: lk.externLibs
+		usedExterns: lk.usedExterns
+		errors: lk.errors
+		exportSyms: lk.exportSyms
+		weakSyms: lk.weakSyms
+		stripDebug: true
+	}
+	let result = linker.LinkELF64StaticLib(var obj)
+	for e in lk.errors {
+		user.errors.Push(e)
+	}
+	result
+}

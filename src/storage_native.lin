@@ -1,0 +1,27 @@
+@file:When(BuildTarget.ARCH != .Wasm32)
+@file:Unsafe
+
+import core.mem
+import core.alloc
+
+fun Reserve(len: I64) -> *U8 {
+	match alloc.TryAlloc[U8](len) {
+		.Some(p) => {
+			mem.Zero(p, len)
+			p
+		}
+		.None => 0 as *U8
+	}
+}
+
+fun CopyBytes(dst: *U8, src: *U8, len: I64) {
+	mem.Move(dst, src, len)
+}
+
+fun FillBytes(dst: *U8, value: I32, len: I64) {
+	var i = 0
+	for i < len {
+		dst[i] = value as U8
+		i += 1
+	}
+}

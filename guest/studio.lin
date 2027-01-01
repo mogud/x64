@@ -1,0 +1,138 @@
+@file:When(BuildTarget.OS == .Custom)
+
+// This file is added to a private copy of Studio for the x64 image.
+// Keep package graphs and external assets on the regular guest build
+// path. For ordinary modules, send the source files as a bounded batch.
+import std.fs
+import std.io
+import std.process
+import ui
+
+fun BuildCall(ptr: I64, length: I64) -> I64 {
+	var result = 0
+	unsafe {
+		asm(ptr, length, out result, "rax", "rbx", "rcx", "rdx") {
+            mov rcx, ${ptr}
+            mov rdx, ${length}
+            mov eax, 0x40004C49
+            cpuid
+            mov ${result}, rax
+        }
+	}
+	result
+}
+
+fun SourceWord(out: List[U8], v: I64) {
+	out.Push(v as U8)
+	out.Push((v >> 8) as U8)
+	out.Push((v >> 16) as U8)
+	out.Push((v >> 24) as U8)
+}
+
+fun CollectSource(out: List[U8], path: String) -> Bool {
+	let data = match fs.ReadBytes(path) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	let name = Base(path)
+	if name.Len() < 1 || out.Len() + data.Len() + name.Len() + 8 > 131072 {
+		return false
+	}
+	SourceWord(out, name.Len())
+	SourceWord(out, data.Len())
+	for v in name.Bytes() {
+		out.Push(v)
+	}
+	for v in data {
+		out.Push(v)
+	}
+	true
+}
+
+fun GatherSources(out: List[U8], root: String, path: String) -> Bool {
+	if BuildCall(0, 0) != 0x40004C49 {
+		return false
+	}
+	SourceWord(out, 0x34365800)
+	if root == path {
+		return CollectSource(out, path)
+	}
+	let manifest = fs.ReadText(Join(root, "lin.toml")).Ok() ?? ""
+	if manifest == "" || manifest.Contains("dependencies") || manifest.Contains("features") ||
+			manifest.Contains("build") || manifest.Contains("unsafe") ||
+			manifest.Contains("workspace") || manifest.Contains("[[") || manifest.Contains("bare") {
+		return false
+	}
+	let dir = Parent(path)
+	let compact = manifest.Replace(" ", "").Replace("\t", "")
+	if dir == Join(root, "src") {
+		if compact.Contains("entry=") && !compact.Contains(#"entry="src""#) {
+			return false
+		}
+	} else if dir != root || !compact.Contains(#"entry=".""#) {
+		return false
+	}
+	let files = match fs.ListEntries(dir) {
+		.Ok(v) => v
+		.Err(_) => return false
+	}
+	if files.Len() > 128 {
+		return false
+	}
+	// A reproducible module order, independent of FAT directory layout.
+	var i = 1
+	for i < files.Len() {
+		let name = files[i]
+		var j = i
+		for j > 0 && files[j - 1] > name {
+			files[j] = files[j - 1]
+			j -= 1
+		}
+		files[j] = name
+		i += 1
+	}
+	for name in files {
+		if name.EndsWith(".lin") && !name.EndsWith("_test.lin") && !CollectSource(out, Join(dir, name)) {
+			return false
+		}
+	}
+	out.Len() > 4
+}
+
+fun BuildForBrowser(cmd: process.Command, root: String, path: String, target: String) -> process.Output ! io.IoError {
+	let source: List[U8] = []
+	if !GatherSources(source, root, path) {
+		return cmd.Output()
+	}
+	var accepted = fixed (source) { unsafe BuildCall(source.AsPtr() as I64, source.Len()) }
+	for accepted == -2 {
+		unsafe ui.Sleep(5000000)
+		accepted = fixed (source) { unsafe BuildCall(source.AsPtr() as I64, source.Len()) }
+	}
+	if accepted != 1 {
+		return cmd.Output()
+	}
+	Println("X64_BUILD_START")
+	var reply = 0
+	for reply == 0 {
+		unsafe ui.Sleep(10000000)
+		reply = BuildCall(1, 0)
+	}
+	if reply < 4 || (reply >> 2) > 2097152 {
+		return cmd.Output()
+	}
+	let size = reply >> 2
+	let buf = List[U8].WithCapacity(size)
+	unsafe buf.SetLen(size)
+	let read = fixed (buf) { unsafe BuildCall(buf.AsPtr() as I64, -size) }
+	if read != 1 || (reply & 3) == 2 {
+		return cmd.Output()
+	}
+	if (reply & 3) != 0 {
+		let message = String.FromBytes(buf.AsSlice())
+		return .Ok(process.Output{ status: 1; stdout: ""; stderr: message })
+	}
+	try fs.WriteBytes(target, buf.AsSlice())
+	Println("X64_BUILD_OK " + size.ToString())
+	.Ok(process.Output{ status: 0; stdout: ""; stderr: "" })
+}

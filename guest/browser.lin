@@ -1,0 +1,60 @@
+@file:When(BuildTarget.OS == .Custom)
+
+// LinOS Browser keeps its own HTML, CSS, layout, font and paint code.
+// Submit a compressed PNG to the same decoder running as Wasm, then
+// validate the returned pixel count before publishing a DecodedImage.
+import ui
+import draw { DecodedImage; DecodeImageBytes }
+
+fun ImageCall(ptr: I64, length: I64) -> I64 {
+	var result = 0
+	unsafe {
+		asm(ptr, length, out result, "rax", "rbx", "rcx", "rdx") {
+            mov rcx, ${ptr}
+            mov rdx, ${length}
+            mov eax, 0x40004C50
+            cpuid
+            mov ${result}, rax
+        }
+	}
+	result
+}
+
+fun PngDim(data: Slice[U8], i: I64) -> I64 {
+	((data[i] as I64) << 24) | ((data[i + 1] as I64) << 16) | ((data[i + 2] as I64) << 8) | (data[i + 3] as I64)
+}
+
+fun BrowserImage(data: Slice[U8]) -> DecodedImage ! String {
+	if data.Len() < 24 || data.Len() > 2097152 || PngDim(data, 0) != 0x89504E47 || ImageCall(0, 0) != 0x40004C50 {
+		return DecodeImageBytes(data)
+	}
+	let w = PngDim(data, 16)
+	let h = PngDim(data, 20)
+	if w < 1 || h < 1 || w > 4096 || h > 4096 || w * h > 2097152 {
+		return DecodeImageBytes(data)
+	}
+	var accepted = fixed (data) { unsafe ImageCall(data.AsPtr() as I64, data.Len()) }
+	for accepted == -2 {
+		unsafe ui.Sleep(5000000)
+		accepted = fixed (data) { unsafe ImageCall(data.AsPtr() as I64, data.Len()) }
+	}
+	if accepted != 1 {
+		return DecodeImageBytes(data)
+	}
+	var status = 0
+	for status == 0 {
+		unsafe ui.Sleep(10000000)
+		status = ImageCall(1, 0)
+	}
+	let n = status >> 2
+	if n < 1 || n > 8388608 {
+		return DecodeImageBytes(data)
+	}
+	let buf = List[U8].WithCapacity(n)
+	unsafe buf.SetLen(n)
+	let ok = fixed (buf) { unsafe ImageCall(buf.AsPtr() as I64, -n) }
+	if (status & 3) != 0 || ok != 1 || n != w * h * 4 {
+		return DecodeImageBytes(data)
+	}
+	.Ok(DecodedImage{ width: w as I32; height: h as I32; rgba: buf })
+}

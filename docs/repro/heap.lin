@@ -1,0 +1,10 @@
+@file:Unsafe
+
+@Extern("__lin_wasm_alloc")
+unsafe fun Alloc(size: I64) -> *U8
+
+@Export("probe")
+pub fun Probe() -> I64 {
+    Alloc(256 * 1024 * 1024) as I64
+}
+pub fun Main() {}

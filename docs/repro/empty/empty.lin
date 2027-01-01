@@ -1,0 +1,5 @@
+@file:Unsafe
+
+// The browser allocates a single x64 instance per worker. All external
+// addresses are offsets in WebAssembly.Memory, never guest virtual addresses.
+pub fun Main() {}

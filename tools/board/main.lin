@@ -1,0 +1,37 @@
+@file:Unsafe
+
+import rv32.src.machine
+
+@Extern("__lin_wasm_alloc")
+unsafe fun Allocate(len: I64) -> *U8
+
+unsafe var storage: I64 = 0
+
+@Export("input")
+pub fun Input(n: I64) -> I64 {
+	if n != machine.JOB_SIZE {
+		return 0
+	}
+	storage = Allocate(n) as I64
+	storage
+}
+
+@Export("result")
+pub fun Result() -> I64 {
+	storage
+}
+
+@Export("size")
+pub fun Size() -> I64 {
+	machine.JOB_SIZE
+}
+
+@Export("step")
+pub fun Step(p: I64, n: I64) -> I64 {
+	if p != storage || p == 0 || n != machine.JOB_SIZE {
+		return 2
+	}
+	if machine.SliceBoard(p as *U8) { 0 } else { 2 }
+}
+
+pub fun Main() {}

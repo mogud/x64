@@ -1,0 +1,155 @@
+@file:Unsafe
+
+import backend.x64
+import syntax
+import ir
+import diag
+import tools
+import sem
+
+@Extern("__lin_wasm_alloc")
+fun Alloc(n: I64) -> *U8
+
+unsafe var outputPtr: I64 = 0
+unsafe var outputLen: I64 = 0
+
+@Export("input")
+pub fun Input(size: I64) -> I64 {
+	Alloc(size) as I64
+}
+
+@Export("result")
+pub fun Result() -> I64 {
+	outputPtr
+}
+
+@Export("size")
+pub fun Size() -> I64 {
+	outputLen
+}
+
+fun Text(addr: I64, n: I64) -> String {
+	let sb = StringBuilder.New()
+	let p = addr as *U8
+	var i = 0
+	for i < n {
+		sb.AppendByte(p[i])
+		i += 1
+	}
+	sb.Build()
+}
+
+fun ErrorText(msg: String) -> I64 {
+	let n = msg.Len()
+	let p = Alloc(n)
+	var i = 0
+	for i < n {
+		p[i] = msg.ByteAt(i)
+		i += 1
+	}
+	outputPtr = p as I64
+	outputLen = n
+	1
+}
+
+fun Diagnostic(d: diag.Diagnostic) -> I64 {
+	if d.file != "" {
+		return ErrorText(d.FormatPlain())
+	}
+	ErrorText(d.WithFile("main.lin").FormatPlain())
+}
+
+fun InputFile(files: List[syntax.FileNode], name: String, text: String) -> I64 {
+	if text.Contains("@Embed(") {
+		return 2
+	}
+	let pr = syntax.ParseSource(text)
+	if pr.errors.Len() != 0 {
+		return Diagnostic(pr.errors[0].WithFile(name))
+	}
+	var file = pr.file
+	file.sourcePath = name
+	if sem.MatchesWhenAttrs(file.fileAttrs, "custom", "x86_64") {
+		files.Push(file)
+	}
+	0
+}
+
+// The unframed form is useful for compiler probes. Studio uses a NUL
+// prefix followed by the protocol name and length-delimited file pairs.
+fun GatherInput(files: List[syntax.FileNode], addr: I64, n: I64) -> I64 {
+	if n < 4 || *(addr as *U32) != 0x34365800u32 {
+		return InputFile(files, "main.lin", Text(addr, n))
+	}
+	var pos = 4
+	for pos < n {
+		if n - pos < 8 {
+			return 2
+		}
+		let len = *((addr + pos) as *U32) as I64
+		let size = *((addr + pos + 4) as *U32) as I64
+		pos += 8
+		if len < 1 || len > 1024 || len + size > n - pos {
+			return 2
+		}
+		let path = Text(addr + pos, len)
+		let code = InputFile(files, path, Text(addr + pos + len, size))
+		if code != 0 {
+			return code
+		}
+		pos += len + size
+	}
+	0
+}
+
+@Export("compile")
+pub fun Compile(addr: I64, n: I64, rtAddr: I64, rtSize: I64) -> I64 {
+	let files: List[syntax.FileNode] = []
+	let status = GatherInput(files, addr, n)
+	if status == 1 {
+		return 1
+	}
+	if status != 0 || !ResolveModules(files) {
+		_ = ErrorText("Package needs the guest compiler")
+		return 2
+	}
+	let inputs = tools.ApplySourceGeneratorsForTarget(files, "custom", "x86_64")
+	let sess = ir.NewCompileSessionForTarget("custom", "x86_64")
+	let user = ir.LowerProgramToIRWithSession(inputs, false, false, "", false, sess)
+	if user.errors.Len() != 0 {
+		return Diagnostic(user.errors[0])
+	}
+	var hasMain = false
+	for fn in user.funcs {
+		if fn.isEntryMain {
+			hasMain = true
+		}
+	}
+	if !hasMain {
+		return ErrorText("No Main function for this target")
+	}
+	let rt = match ir.DecodeIrProgram(Text(rtAddr, rtSize)) {
+		.Some(v) => v
+		.None => return ErrorText("Invalid runtime IR")
+	}
+	rt.session = sess.WithTarget("custom", "x86_64")
+	for fn in rt.funcs {
+		fn.isRuntime = true
+	}
+	let bytes = x64.Archive(user, rt)
+	if user.errors.Len() != 0 {
+		return Diagnostic(user.errors[0])
+	}
+	let size = bytes.Len()
+	let p = Alloc(size)
+	var i = 0
+	for i < size {
+		p[i] = bytes[i]
+		i += 1
+	}
+	outputPtr = p as I64
+	outputLen = size
+	0
+}
+
+pub fun Main() {}

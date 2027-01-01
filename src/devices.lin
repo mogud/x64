@@ -1,0 +1,264 @@
+@file:Unsafe
+
+// Legacy PC peripherals used by LinOS. Control words live with the CPU
+// so that the entire board, including queued input, can be checkpointed.
+const PCI_ADDR = 90
+const UART = 91
+const I8042 = 92
+const MASTER = 93
+const SLAVE = 94
+const TIMER_DEADLINE = 95
+const TIMER_GATE = 96
+const MOUSE_MODE = 97
+const KEYS_HEAD = 98
+const KEYS_TAIL = 99
+const MOUSE_HEAD = 100
+const MOUSE_TAIL = 101
+const QUEUE = 102
+const VQ_INDEX = 103
+const VQ_STATUS = 104
+const VQ_ISR = 105
+const PENDING = 106
+const IRQ_ACTIVE = 107
+const TIMER_ARMED = 108
+const TSC_BIAS = 109
+const KEYS = 128 // 256 bytes
+const POINTERS = 160 // 64 * 4 words
+
+fun Clock() -> I64 {
+	r[TICKS] + r[TSC_BIAS] + (r[COUNT] >> 2)
+}
+
+@Export("time")
+pub fun Time(ns: I64) {
+	if ns > r[TICKS] {
+		r[TICKS] = ns
+	}
+	if r[TIMER_ARMED] != 0 && Clock() >= r[TIMER_DEADLINE] {
+		r[PENDING] = r[PENDING] | 1
+		r[TIMER_DEADLINE] = Clock() + 1000000
+	}
+}
+
+@Export("key")
+pub fun Key(scan: I64) {
+	if r[KEYS_TAIL] - r[KEYS_HEAD] >= 256 {
+		return
+	}
+	let p = (r + KEYS) as *U8
+	p[r[KEYS_TAIL] & 255] = scan as U8
+	r[KEYS_TAIL] += 1
+	r[PENDING] = r[PENDING] | 2
+}
+
+@Export("pointer")
+pub fun Pointer(x: I64, y: I64, buttons: I64, wheel: I64) {
+	if r[MOUSE_MODE] != 2 {
+		return
+	}
+	let tail = r[MOUSE_TAIL]
+	var idx = tail
+	if tail != r[MOUSE_HEAD] {
+		let p = POINTERS + (tail - 1 & 63) * 4
+		if r[p + 2] == buttons && wheel == 0 && r[p + 3] == 0 {
+			idx -= 1
+		}
+	}
+	if idx - r[MOUSE_HEAD] >= 64 {
+		return
+	}
+	let at = POINTERS + (idx & 63) * 4
+	r[at] = (x * 65535 + FB_WIDTH - 2) / (FB_WIDTH - 1)
+	r[at + 1] = (y * 65535 + FB_HEIGHT - 2) / (FB_HEIGHT - 1)
+	r[at + 2] = buttons
+	r[at + 3] = wheel
+	r[MOUSE_TAIL] = idx + 1
+	r[PENDING] = r[PENDING] | (1 << 12)
+}
+
+fun MousePort() -> I64 {
+	let cmd = r[CX] & 65535
+	let arg = r[BX] & MASK32
+	if cmd == 10 {
+		r[BX] = 0x564D5868
+		return 1
+	}
+	if cmd == 41 {
+		r[MOUSE_MODE] = if arg == 0x45414552 {
+			1
+		} else {
+			if arg == 0x53424152 { 2 } else { 0 }
+		}
+		return 0
+	}
+	if cmd == 40 {
+		if r[MOUSE_MODE] == 1 {
+			return 1
+		}
+		return (r[MOUSE_TAIL] - r[MOUSE_HEAD]) * 4
+	}
+	if cmd == 39 {
+		if arg == 1 {
+			return 0x3442554A
+		}
+		if r[MOUSE_HEAD] < r[MOUSE_TAIL] {
+			let i = POINTERS + (r[MOUSE_HEAD] & 63) * 4
+			r[MOUSE_HEAD] += 1
+			if r[MOUSE_HEAD] == r[MOUSE_TAIL] {
+				r[PENDING] = r[PENDING] & ~(1 << 12)
+			}
+			r[BX] = r[i]
+			r[CX] = r[i + 1]
+			r[DX] = r[i + 3] & MASK32
+			let b = r[i + 2]
+			return ((b & 1) << 5) | ((b & 2) << 3) | ((b & 4) << 1)
+		}
+	}
+	0
+}
+
+fun Irq() -> Bool {
+	if r[PENDING] == 0 || r[IRQ_DELAY] > 0 || (r[FL] & IF_BIT) == 0 || r[IRQ_ACTIVE] != 0 {
+		return false
+	}
+	let pending = r[PENDING] & ~(r[MASTER] | (r[SLAVE] << 8))
+	if pending == 0 {
+		return false
+	}
+	let irq = if (pending & 2) != 0 {
+		1
+	} else {
+		if (pending & 0x1000) != 0 { 12 } else { 0 }
+	}
+	r[PENDING] = r[PENDING] & ~(1 << irq)
+	r[IRQ_ACTIVE] = irq + 1
+	Interrupt(32 + irq, 0, false)
+	true
+}
+
+fun PciValue(cfg: I64) -> I64 {
+	if (cfg & 0x80000000) == 0 {
+		return MASK32
+	}
+	let device = (cfg >> 8) & 0xFFFF
+	let offset = cfg & 252
+	if device == 8 { // 00:01.0, PIIX4 power management
+		return match offset {
+			0 => 0x71138086
+			0x40 => 0xB001
+			0x80 => 1
+			_ => 0
+		}
+	}
+	if device == 16 && diskSize > 0 { // 00:02.0, legacy VirtIO block
+		return match offset {
+			0 => 0x10011AF4
+			4 => 5
+			8 => 0x01000000
+			16 => 0xC001
+			_ => 0
+		}
+	}
+	MASK32
+}
+
+fun InPort(port: I64, w: I64) -> I64 {
+	_ = w
+	if port == 0x3FD {
+		return 0x60
+	}
+	if port == 0x5658 {
+		return MousePort()
+	}
+	if port == 0x64 {
+		return Flag(r[KEYS_HEAD] < r[KEYS_TAIL], 1)
+	}
+	if port == 0x60 {
+		if r[KEYS_HEAD] == r[KEYS_TAIL] {
+			return 0
+		}
+		let p = (r + KEYS) as *U8
+		let b = p[r[KEYS_HEAD] & 255]
+		r[KEYS_HEAD] += 1
+		if r[KEYS_HEAD] == r[KEYS_TAIL] {
+			r[PENDING] = r[PENDING] & ~2
+		}
+		return b as I64
+	}
+	if port == 0x61 {
+		if r[TIMER_GATE] == 1 {
+			r[TSC_BIAS] += 10000000
+			r[TIMER_GATE] = 33
+		}
+		return r[TIMER_GATE]
+	}
+	if port == 0xCFC {
+		return PciValue(r[PCI_ADDR])
+	}
+	if port == 0xC013 {
+		let v = r[VQ_ISR]
+		r[VQ_ISR] = 0
+		return v
+	}
+	match port {
+		0x21 => r[MASTER]
+		0xA1 => r[SLAVE]
+		0xC000 => 0
+		0xC008 => r[QUEUE] >> 12
+		0xC00C => 128
+		0xC012 => r[VQ_STATUS]
+		0xC014 => diskSize / 512
+		0xC018 => 0
+		_ => 0
+	}
+}
+
+fun OutPort(port: I64, w: I64, value: I64) {
+	_ = w
+	if port == 0x3F8 && (r[UART] & 128) == 0 {
+		serial[r[SERIAL_N] & SERIAL_CAP - 1] = value as U8
+		r[SERIAL_N] += 1
+	} else if port == 0x3FB {
+		r[UART] = value
+	} else if port == 0xCF8 {
+		r[PCI_ADDR] = value
+	} else if port == 0xC008 {
+		r[QUEUE] = value << 12
+	} else if port == 0xC010 && value == 0 {
+		DiskNotify()
+	} else if port == 0xC012 {
+		r[VQ_STATUS] = value
+		if value == 0 {
+			r[QUEUE] = 0
+			r[VQ_INDEX] = 0
+			r[VQ_ISR] = 0
+		}
+	} else if port == 0x64 {
+		r[I8042] = value
+		if value == 0x20 {
+			Key(0x47)
+		}
+		if value == 0xFE {
+			r[STOP] = 101
+		}
+	} else if port == 0x60 {
+		if r[I8042] == 0xD4 {
+			Key(0xFA)
+		}
+		r[I8042] = 0
+	} else if port == 0x61 {
+		r[TIMER_GATE] = value & 1
+	} else if port == 0x40 {
+		r[TIMER_ARMED] = 1
+	} else if port == 0x21 {
+		r[MASTER] = value
+	} else if port == 0xA1 {
+		r[SLAVE] = value
+	} else if port == 0x20 && value == 0x20 {
+		r[IRQ_ACTIVE] = 0
+	} else if port == 0xB004 && (value & 0x2000) != 0 {
+		r[STOP] = 100
+	} else if port == 0xF4 {
+		Fail(102, value)
+	}
+}

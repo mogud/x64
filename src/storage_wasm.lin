@@ -1,0 +1,46 @@
+@file:When(BuildTarget.ARCH == .Wasm32)
+@file:Unsafe
+
+@Extern("__lin_wasm_alloc")
+unsafe fun Allocate(len: I64) -> *U8
+
+@Extern("__lin_wasm_memcpy")
+unsafe fun CopyBytes(dest: *U8, src: *U8, len: I64)
+
+@Extern("__lin_wasm_memset")
+unsafe fun FillBytes(dest: *U8, value: I32, len: I64)
+
+// Explicit host storage for guest RAM and the disk. The low 256 MiB
+// belong to the Lin allocator. Never patch the allocator or mix arenas.
+unsafe var arenaTop: I64 = 0
+unsafe var arenaEnd: I64 = 0
+
+@Export("arena")
+pub fun Arena(byteLength: I64) -> I64 {
+	if r as I64 != 0 || byteLength <= 256 * MB || byteLength > 2047 * MB {
+		return 0
+	}
+	arenaTop = 256 * MB
+	arenaEnd = byteLength
+	arenaTop
+}
+
+fun Reserve(len: I64) -> *U8 {
+	if arenaTop == 0 {
+		// Avoid the allocator's hard 256 MiB trap. Small test machines
+		// can use it without an explicit arena.
+		if len < 0 || len > 220 * MB - smallTotal {
+			return 0 as *U8
+		}
+		smallTotal += len
+		return Allocate(len)
+	}
+	let p = arenaTop
+	if len < 0 || len > arenaEnd - p {
+		return 0 as *U8
+	}
+	arenaTop = p + len + 7 & -8
+	p as *U8
+}
+
+unsafe var smallTotal: I64 = 0

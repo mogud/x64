@@ -1,0 +1,235 @@
+@file:Unsafe
+
+fun Szp(v: I64, w: I64) -> I64 {
+	let b = v & 255
+	let parity = (0x9669 >> ((b ^ (b >> 4)) & 15)) & 1
+	Flag(v == 0, ZF) | (((v >> (8 * w - 1)) & 1) << 7) | (parity << 2)
+}
+
+@Export("alu")
+pub fun Arithmetic(kind: I64, w: I64, x: I64, y: I64) -> I64 {
+	let mask = Mask(w)
+	let old = r[FL]
+	var flags = old & ~ARITH
+	var z = 0
+	if kind == AND || kind == TEST {
+		z = x & y
+	} else if kind == OR {
+		z = x | y
+	} else if kind == XOR {
+		z = x ^ y
+	} else {
+		let sign = 1 << (w * 8 - 1)
+		if kind == ADD || kind == INC || kind == ADC {
+			let carry = if kind == ADC { old & CF } else { 0 }
+			z = x + y + carry & mask
+			if z as U64 < x as U64 || (carry != 0 && z == x) {
+				flags = flags | CF
+			}
+			if (~(x ^ y) & (x ^ z) & sign) != 0 {
+				flags = flags | OF
+			}
+		} else {
+			let borrow = if kind == SBB { old & CF } else { 0 }
+			z = x - y - borrow & mask
+			if x as U64 < y as U64 || (borrow != 0 && x == y) {
+				flags = flags | CF
+			}
+			if ((x ^ y) & (x ^ z) & sign) != 0 {
+				flags = flags | OF
+			}
+		}
+		flags = flags | ((x ^ y ^ z) & AF)
+		if kind == INC || kind == DEC {
+			flags = (flags & ~CF) | (old & CF)
+		}
+	}
+	r[FL] = flags | Szp(z, w)
+	z
+}
+
+fun Condition(cc: I64) -> Bool {
+	let f = r[FL]
+	if cc == 16 {
+		return r[CX] == 0
+	}
+	let v = match cc >> 1 {
+		0 => (f & OF) != 0
+		1 => (f & CF) != 0
+		2 => (f & ZF) != 0
+		3 => (f & (CF | ZF)) != 0
+		4 => (f & SF) != 0
+		5 => (f & PF) != 0
+		6 => ((f ^ (f >> 4)) & SF) != 0
+		_ => (f & ZF) != 0 || ((f ^ (f >> 4)) & SF) != 0
+	}
+	v != ((cc & 1) != 0)
+}
+
+@Export("shift")
+pub fun Shift(op: I64, w: I64, x: I64, by: I64) -> I64 {
+	let bits = w * 8
+	var n = by & (if w == 8 { 63 } else { 31 })
+	if n == 0 {
+		return x
+	}
+	let mask = Mask(w)
+	var z = x
+	var carry = 0
+	var overflow = false
+	if op < 4 {
+		if op <= 1 {
+			n = n & bits - 1
+		}
+		if n == 0 {
+			return x
+		}
+		if op == 0 {
+			z = ((x << n) | (((x as U64) >> ((bits - n) as U64)) as I64)) & mask
+			carry = z & 1
+			overflow = ((z >> (bits - 1)) & 1) != carry
+		} else if op == 1 {
+			z = ((((x as U64) >> (n as U64)) as I64) | (x << (bits - n))) & mask
+			carry = (z >> (bits - 1)) & 1
+			overflow = (((z >> (bits - 2)) ^ carry) & 1) != 0
+		} else {
+			carry = r[FL] & CF
+			var i = 0
+			for i < n {
+				let last = carry
+				if op == 2 {
+					carry = (z >> (bits - 1)) & 1
+					z = ((z << 1) | last) & mask
+				} else {
+					carry = z & 1
+					z = (((z as U64) >> 1u64) as I64) | (last << (bits - 1))
+				}
+				i += 1
+			}
+			overflow = ((x ^ z) & (1 << (bits - 1))) != 0
+		}
+		r[FL] = (r[FL] & ~(CF | OF)) | carry | Flag(overflow, OF)
+		return z
+	}
+	if op == 4 || op == 6 {
+		carry = if n <= bits { (x >> (bits - n)) & 1 } else { 0 }
+		z = (x << n) & mask
+		overflow = ((z >> (bits - 1)) & 1) != carry
+	} else {
+		carry = (x >> (n - 1)) & 1
+		if op == 5 {
+			z = ((x as U64) >> (n as U64)) as I64
+			overflow = ((x >> (bits - 1)) & 1) != 0
+		} else {
+			z = (Signed(x, w) >> n) & mask
+		}
+	}
+	r[FL] = (r[FL] & ~ARITH) | Szp(z, w) | carry | Flag(overflow, OF)
+	z
+}
+
+fun HighProduct(x: I64, y: I64, signed: Bool) -> I64 {
+	let a = x & MASK32
+	let b = (x >> 32) & MASK32
+	let c = y & MASK32
+	let d = (y >> 32) & MASK32
+	let t = b * c + (((a * c) >> 32) & MASK32)
+	let u = a * d + (t & MASK32)
+	var hi = b * d + ((t >> 32) & MASK32) + ((u >> 32) & MASK32)
+	if signed {
+		if x < 0 {
+			hi -= y
+		}
+		if y < 0 {
+			hi -= x
+		}
+	}
+	hi
+}
+
+fun Multiply(x: I64, y: I64, w: I64, signed: Bool, wide: Bool) -> I64 {
+	let a = if signed { Signed(x, w) } else { x }
+	let b = if signed { Signed(y, w) } else { y }
+	let lo = a * b & Mask(w)
+	let hi = if w == 8 {
+		HighProduct(a, b, signed)
+	} else {
+		((a * b) >> (8 * w)) & Mask(w)
+	}
+	let overflow = if signed {
+		Signed(hi, w) != (Signed(lo, w) >> 63)
+	} else {
+		hi != 0
+	}
+	r[FL] = (r[FL] & ~(CF | OF)) | Flag(overflow, CF | OF)
+	if wide {
+		if w == 1 {
+			StoreReg(AX, 2, (hi << 8) | lo)
+		} else {
+			StoreReg(AX, w, lo)
+			StoreReg(DX, w, hi)
+		}
+	}
+	lo
+}
+
+// DX:AX / operand. Use the host divide when the dividend fits in 64
+// bits. The long division path handles the full 128-bit dividend.
+fun Divide(y: I64, w: I64, signed: Bool) {
+	let mask = Mask(w)
+	var hi = if w == 1 {
+		(r[AX] >> 8) & 255
+	} else {
+		r[DX] & mask
+	}
+	var lo = r[AX] & mask
+	let neg = signed && Signed(hi, w) < 0
+	let denNeg = signed && Signed(y, w) < 0
+	if neg {
+		hi = ~hi + Flag(lo == 0, 1) & mask
+		lo = -lo & mask
+	}
+	let den = if denNeg { -y & mask } else { y }
+	if den == 0 || hi as U64 >= den as U64 {
+		r[FAULT] = -1
+		return
+	}
+	var q = 0
+	var rem = 0
+	if hi == 0 || w < 8 {
+		let dividend = if hi == 0 { lo } else { lo | (hi << (w * 8)) }
+		q = (dividend as U64 / den as U64) as I64
+		rem = dividend - q * den
+	} else {
+		rem = hi
+		var k = 64
+		for k > 0 {
+			k -= 1
+			let top = rem < 0
+			rem = (rem << 1) | ((lo >> k) & 1)
+			if top || rem as U64 >= den as U64 {
+				rem -= den
+				q = q | (1 << k)
+			}
+		}
+	}
+	if signed {
+		let limit = 1 << (8 * w - 1)
+		if q as U64 > limit as U64 || (q == limit && neg == denNeg) {
+			r[FAULT] = -1
+			return
+		}
+		if neg != denNeg {
+			q = -q
+		}
+		if neg {
+			rem = -rem
+		}
+	}
+	if w == 1 {
+		StoreReg(AX, 2, (q & 255) | (rem << 8))
+	} else {
+		StoreReg(AX, w, q)
+		StoreReg(DX, w, rem)
+	}
+}

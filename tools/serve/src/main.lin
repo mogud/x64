@@ -1,0 +1,98 @@
+// Local preview bound only to the IPv4 loopback interface. The allow
+// list keeps compiler sources, build products and raw disks private.
+import std.fs
+import std.os
+import std.net
+import std.http
+import std.time
+
+fun Mime(path: String) -> String {
+	match path {
+		"/index.html" => "text/html; charset=utf-8"
+		"/screen.css" => "text/css; charset=utf-8"
+		"/mark.svg" => "image/svg+xml"
+		"/bridge.mjs" => "text/javascript"
+		"/worker.mjs" => "text/javascript"
+		"/compiler.mjs" => "text/javascript"
+		"/panel.wasm" => "application/wasm"
+		"/x64.wasm" => "application/wasm"
+		"/image.json" => "application/json"
+		"/desktop.bin.gz" => "application/octet-stream"
+		"/browser.bin.gz" => "application/octet-stream"
+		"/compiler.bin.gz" => "application/octet-stream"
+		"/codec.bin.gz" => "application/octet-stream"
+		"/board.bin.gz" => "application/octet-stream"
+		"/cross.bin.gz" => "application/octet-stream"
+		"/native.bin.gz" => "application/octet-stream"
+		"/typeface.bin.gz" => "application/octet-stream"
+		_ => ""
+	}
+}
+
+fun Handle(req: http.Request) -> http.Response {
+	if req.method != "GET" && req.method != "HEAD" {
+		return http.Response.New(405, "Method Not Allowed", "GET or HEAD")
+	}
+	var end = 0
+	for end < req.path.Len() && req.path.ByteAt(end) != 63u8 {
+		end += 1
+	}
+	let raw = req.path.Slice(0, end)
+	let name = if raw == "/" { "/index.html" } else { raw }
+	let mime = Mime(name)
+	if mime == "" {
+		return http.Response.NotFound("Missing")
+	}
+	let data = match fs.ReadBytes("dist" + name) {
+		.Ok(buf) => buf
+		.Err(_) => return http.Response.NotFound("Build the local page first.")
+	}
+	var res = http.Response.Ok(String.FromBytes(data.AsSlice()))
+	_ = res.SetHeader("Content-Type", mime)
+	_ = res.SetHeader("Cache-Control", "no-cache")
+	_ = res.SetHeader("X-Content-Type-Options", "nosniff")
+	res
+}
+
+pub fun Main() -> I64 {
+	let args = os.Args()
+	var port = 8640
+	if args.Len() > 1 {
+		port = 0
+		for c in args[1].Bytes() {
+			if c < 48u8 || c > 57u8 {
+				return 2
+			}
+			port = port * 10 + c as I64 - 48
+			if port > 65535 {
+				return 2
+			}
+		}
+		if port == 0 {
+			return 2
+		}
+	}
+	let addr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), port as U16)
+	let opts = http.ServerConfig{
+		readTimeout: time.Duration.FromSeconds(10)
+		writeTimeout: time.Duration.FromSeconds(30)
+		maxHeaderBytes: 16384
+		maxBodyBytes: 1024
+		maxKeepAliveRequests: 16
+	}
+	let server = match http.Server.Bind(addr, opts) {
+		.Err(e) => {
+			Println(e.ToString())
+			return 1
+		}
+		.Ok(v) => v
+	}
+	Println("x64   http://127.0.0.1:" + port.ToString() + "/")
+	match server.Serve(req => Handle(req)) {
+		.Err(e) => {
+			Println(e.ToString())
+			return 1
+		}
+		.Ok(_) => 0
+	}
+}

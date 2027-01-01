@@ -1,0 +1,460 @@
+@file:Unsafe
+
+// Small, fixed-capacity WebAssembly binary writer shared by the dispatch
+// loop and the trace compiler. The host only links bytes produced here.
+const CODE_CAP = 4 * MB
+const I32_TYPE = 0x7F
+const I64_TYPE = 0x7E
+const VOID = 0x40
+const FN_STEP = 0
+const FN_ADDR = 1
+const FN_ALU = 2
+const FN_SHIFT = 3
+const FN_MUL = 4
+const FN_CC = 5
+const FN_WIDE = 6
+const FN_FP = 7
+const FN_BASE = 8
+const FN_FAST_ADDR = FN_BASE
+
+unsafe var output: *U8 = 0 as *U8
+unsafe var offset: I64 = 0
+
+fun Emit(b: I64) {
+	if offset < CODE_CAP {
+		output[offset] = b as U8
+	}
+	offset += 1
+}
+
+fun UnsignedLeb(value: I64) {
+	var v = value
+	for v >= 128 {
+		Emit(v | 128)
+		v = v >> 7
+	}
+	Emit(v)
+}
+
+fun SignedLeb(value: I64) {
+	var v = value
+	for v < -64 || v > 63 {
+		Emit(v | 128)
+		v = v >> 7
+	}
+	Emit(v & 127)
+}
+
+// Four-byte LEBs can be filled in without moving the body.
+fun BeginLength() -> I64 {
+	let mark = offset
+	offset += 4
+	mark
+}
+
+fun EndLength(mark: I64) {
+	if offset > CODE_CAP {
+		return
+	}
+	let size = offset - mark - 4
+	output[mark] = (size | 128) as U8
+	output[mark + 1] = ((size >> 7) | 128) as U8
+	output[mark + 2] = ((size >> 14) | 128) as U8
+	output[mark + 3] = (size >> 21) as U8
+}
+
+fun Const32(v: I64) {
+	Emit(0x41)
+	SignedLeb(v)
+}
+
+fun Const64(v: I64) {
+	Emit(0x42)
+	SignedLeb(v)
+}
+
+fun GetLocal(index: I64) {
+	Emit(0x20)
+	Emit(index)
+}
+
+fun SetLocal(index: I64) {
+	Emit(0x21)
+	Emit(index)
+}
+
+fun TeeLocal(index: I64) {
+	Emit(0x22)
+	Emit(index)
+}
+
+fun Invoke(index: I64) {
+	Emit(0x10)
+	Emit(index)
+}
+
+fun Signature(args: I64, result: I64) {
+	Emit(0x60)
+	Emit(args)
+	var i = 0
+	for i < args {
+		Emit(I64_TYPE)
+		i += 1
+	}
+	if result == VOID {
+		Emit(0)
+	} else {
+		Emit(1)
+		Emit(result)
+	}
+}
+
+// Import names are short ASCII strings packed low byte first.
+fun Binding(name: I64, kind: I64) {
+	Emit(1)
+	Emit(101) // e
+	var v = name
+	var n = 0
+	for v != 0 {
+		v = v >> 8
+		n += 1
+	}
+	Emit(n)
+	v = name
+	for v != 0 {
+		Emit(v & 255)
+		v = v >> 8
+	}
+	Emit(kind)
+}
+
+fun Header() {
+	offset = 0
+	Emit(0)
+	Emit(97)
+	Emit(115)
+	Emit(109)
+	Emit(1)
+	Emit(0)
+	Emit(0)
+	Emit(0)
+	Emit(1)
+	let types = BeginLength()
+	Emit(5)
+	Signature(0, VOID)
+	Signature(0, I32_TYPE)
+	Signature(2, I32_TYPE)
+	Signature(4, I64_TYPE)
+	Signature(1, I32_TYPE)
+	EndLength(types)
+	Emit(2)
+	let imports = BeginLength()
+	Emit(10)
+	Binding(0x79726F6D656D, 2) // memory
+	Emit(0)
+	Emit(1)
+	Binding(0x656C626174, 1) // table
+	Emit(0x70)
+	Emit(0)
+	UnsignedLeb(MAX_ENTRIES + 1)
+	Binding(0x70657473, 0) // step
+	Emit(1)
+	Binding(0x72646461, 0) // addr
+	Emit(2)
+	Binding(0x756C61, 0) // alu
+	Emit(3)
+	Binding(0x7466696873, 0) // shift
+	Emit(3)
+	Binding(0x6C756D, 0) // mul
+	Emit(3)
+	Binding(0x6363, 0) // cc
+	Emit(4)
+	Binding(0x65646977, 0) // wide
+	Emit(3)
+	Binding(0x7066, 0) // fp
+	Emit(3)
+	EndLength(imports)
+}
+
+// dispatch() keeps interpreter -> trace -> interpreter transitions in
+// Wasm. A negative result returns to the browser to install a new batch.
+@Export("dispatcher")
+pub fun Dispatcher() -> I64 {
+	if r as I64 == 0 || !PrepareCompiler() {
+		return 0
+	}
+	Header()
+	Emit(3)
+	Emit(2)
+	Emit(1)
+	Emit(1)
+	Emit(7)
+	let exports = BeginLength()
+	Emit(1)
+	Emit(4)
+	Emit(116) // tick
+	Emit(105)
+	Emit(99)
+	Emit(107)
+	Emit(0)
+	Emit(FN_BASE)
+	EndLength(exports)
+	Emit(10)
+	let code = BeginLength()
+	Emit(1)
+	let body = BeginLength()
+	Emit(2)
+	Emit(2)
+	Emit(I32_TYPE)
+	Emit(1)
+	Emit(I64_TYPE)
+	Emit(0x03) // slow dispatch loop
+	Emit(VOID)
+	Invoke(FN_STEP)
+	TeeLocal(0)
+	Const32(0)
+	Emit(0x4C)
+	Emit(0x04)
+	Emit(VOID)
+	GetLocal(0)
+	Emit(0x0F)
+	Emit(0x0B)
+	Emit(0x03) // chain of validated traces
+	Emit(VOID)
+	Const32(r as I64)
+	CpuLoad(EXITS)
+	Const64(1)
+	Emit(0x7C)
+	CpuStore(EXITS)
+	GetLocal(0)
+	Emit(0x11)
+	Emit(0)
+	Emit(0)
+	EmitLink()
+	Emit(0x0C)
+	Emit(0)
+	Emit(0x0B)
+	Emit(0x0B)
+	Emit(0x00)
+	Emit(0x0B)
+	EndLength(body)
+	EndLength(code)
+	offset
+}
+
+fun BeginTraces(count: I64, first: I64) -> I64 {
+	Header()
+	Emit(3)
+	let funcs = BeginLength()
+	UnsignedLeb(count + 1)
+	Emit(2)
+	var i = 0
+	for i < count {
+		Emit(0)
+		i += 1
+	}
+	EndLength(funcs)
+
+	Emit(9)
+	let elements = BeginLength()
+	Emit(1)
+	Emit(0)
+	Const32(first)
+	Emit(0x0B)
+	UnsignedLeb(count)
+	i = 0
+	for i < count {
+		UnsignedLeb(FN_BASE + 1 + i)
+		i += 1
+	}
+	EndLength(elements)
+
+	Emit(10)
+	let body = BeginLength()
+	UnsignedLeb(count + 1)
+	EmitResolve()
+	body
+}
+
+fun FrontLoad(field: I64) {
+	GetLocal(1)
+	Emit(0x29)
+	Emit(3)
+	Emit(field * 8)
+}
+
+fun UnlinkIf() {
+	Emit(0x0D)
+	Emit(1)
+}
+
+fun EmitLink() {
+	CpuLoad(RETRY)
+	Emit(0xA7)
+	UnlinkIf()
+	CpuLoad(IP)
+	TeeLocal(2)
+	GetLocal(2)
+	Const64(17)
+	Emit(0x87)
+	Emit(0x85)
+	GetLocal(2)
+	Const64(34)
+	Emit(0x87)
+	Emit(0x85)
+	Emit(0xA7)
+	Const32(FRONT_MASK)
+	Emit(0x71)
+	Const32(6)
+	Emit(0x74)
+	Const32(front as I64)
+	Emit(0x6A)
+	SetLocal(1)
+	FrontLoad(0)
+	GetLocal(2)
+	Emit(0x52)
+	UnlinkIf()
+	FrontLoad(1)
+	CpuLoad(TLB_KEY)
+	CpuLoad(CS)
+	Emit(0x84)
+	Emit(0x52)
+	UnlinkIf()
+	FrontLoad(2)
+	Emit(0xA7)
+	Emit(0x34)
+	Emit(2)
+	Emit(0)
+	FrontLoad(3)
+	Emit(0x52)
+	UnlinkIf()
+	CpuLoad(COUNT)
+	FrontLoad(5)
+	Emit(0x7C)
+	CpuLoad(FUEL)
+	Emit(0x55)
+	UnlinkIf()
+	FrontLoad(4)
+	Emit(0xA7)
+	TeeLocal(0)
+	Emit(0x45)
+	UnlinkIf()
+	Const32(r as I64)
+	FrontLoad(6)
+	CpuStore(EXEC_PAGE)
+}
+
+// Local to each batch so the browser can inline the TLB hit. Cross-page,
+// cold, protected, display and translated-code accesses go through Resolve.
+fun EmitResolve() {
+	let body = BeginLength()
+	// 0 VA, 1 width and write bit, 2 offset, 3 TLB slot, 4 PA, 5 rights
+	Emit(2)
+	Emit(3)
+	Emit(I32_TYPE)
+	Emit(1)
+	Emit(I64_TYPE)
+	Emit(0x02)
+	Emit(VOID)
+	GetLocal(0)
+	Const64(16)
+	Emit(0x86)
+	Const64(16)
+	Emit(0x87)
+	GetLocal(0)
+	Emit(0x52)
+	Emit(0x0D)
+	Emit(0)
+	GetLocal(0)
+	Emit(0xA7)
+	Const32(4095)
+	Emit(0x71)
+	TeeLocal(2)
+	GetLocal(1)
+	Emit(0xA7)
+	Const32(31)
+	Emit(0x71)
+	Emit(0x6A)
+	Const32(PAGE)
+	Emit(0x4B)
+	Emit(0x0D)
+	Emit(0)
+	GetLocal(0)
+	Emit(0xA7)
+	Const32(8)
+	Emit(0x76)
+	Const32(TLB_MASK << 4)
+	Emit(0x71)
+	Const32(tlb as I64)
+	Emit(0x6A)
+	TeeLocal(3)
+	Emit(0x29)
+	Emit(3)
+	Emit(0)
+	GetLocal(1)
+	Const64(4)
+	Emit(0x88)
+	Const64(CAN_WRITE)
+	Emit(0x83)
+	CpuLoad(CS)
+	Const64(2)
+	Emit(0x83)
+	Const64(1)
+	Emit(0x86)
+	Emit(0x84)
+	Const64(TLB_PRESENT)
+	Emit(0x84)
+	TeeLocal(5)
+	Const64(-4096)
+	Emit(0x84)
+	Emit(0x83)
+	GetLocal(0)
+	Const64(-4096)
+	Emit(0x83)
+	CpuLoad(TLB_KEY)
+	Emit(0x85)
+	GetLocal(5)
+	Emit(0x84)
+	Emit(0x52)
+	Emit(0x0D)
+	Emit(0)
+	GetLocal(3)
+	Emit(0x28)
+	Emit(2)
+	Emit(8)
+	GetLocal(2)
+	Emit(0x6A)
+	SetLocal(4)
+	GetLocal(1)
+	Emit(0xA7)
+	Const32(32)
+	Emit(0x71)
+	Emit(0x04)
+	Emit(VOID)
+	GetLocal(4)
+	Const32(FB)
+	Emit(0x6B)
+	Const32(FB_BYTES)
+	Emit(0x49)
+	UnlinkIf()
+	GetLocal(4)
+	Const32(12)
+	Emit(0x76)
+	Const32(2)
+	Emit(0x74)
+	Emit(0x28)
+	Emit(2)
+	UnsignedLeb(stamps as I64)
+	UnlinkIf()
+	Emit(0x0B)
+	GetLocal(4)
+	Const32(ram as I64)
+	Emit(0x6A)
+	Emit(0x0F)
+	Emit(0x0B)
+	GetLocal(0)
+	GetLocal(1)
+	Invoke(FN_ADDR)
+	Emit(0x0B)
+	EndLength(body)
+}

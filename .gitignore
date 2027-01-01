@@ -1,0 +1,9 @@
+/.lin/
+/build/
+/dist/
+*.wasm
+*.img
+*.efi
+*.a
+*.exe
+*.log

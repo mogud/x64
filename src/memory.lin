@@ -1,0 +1,210 @@
+@file:Unsafe
+
+// Each entry pairs a virtual-page tag and access bits with the page's
+// physical base. The high bits of the tag carry a translation generation.
+// A CR3 load or INVLPG revokes every old translation, including large pages.
+const CAN_EXEC = 1
+const CAN_WRITE = 2
+const CAN_USER = 4
+const TLB_PRESENT = 8
+
+fun Invalidate() {
+	let key = r[TLB_KEY] + 0x1000000000000
+	if key == 0 {
+		FillBytes(tlb as *U8, 0i32, (TLB_MASK + 1) * 16)
+		if front as I64 != 0 {
+			FillBytes(front as *U8, 0i32, (FRONT_MASK + 1) * 64)
+		}
+	}
+	r[TLB_KEY] = key
+}
+
+fun Raw(p: *U8, n: I64) -> I64 {
+	if n == 8 {
+		return *(p as *I64)
+	}
+	if n == 4 {
+		return *(p as *U32) as I64
+	}
+	if n == 2 {
+		return *(p as *U16) as I64
+	}
+	*p as I64
+}
+
+fun PutRaw(p: *U8, n: I64, value: I64) {
+	if n == 8 {
+		*(p as *I64) = value
+		return
+	}
+	if n == 4 {
+		*(p as *U32) = value as U32
+		return
+	}
+	if n == 2 {
+		*(p as *U16) = value as U16
+		return
+	}
+	*p = value as U8
+}
+
+fun PageFault(va: I64, mode: I64, present: I64) -> I64 {
+	if r[FAULT] == 0 {
+		r[CR2] = va
+		r[FAULT] = 14
+		r[ERR] = present | (mode & 6) | ((mode & CAN_EXEC) << 4)
+	}
+	-1
+}
+
+fun Walk(va: I64, mode: I64) -> I64 {
+	if (va >> 47) != 0 && (va >> 47) != -1 {
+		r[FAULT] = 13
+		r[ERR] = 0
+		return -1
+	}
+	var phys = va & -4096
+	var rights = 7
+	if r[CR3] != 0 {
+		var table = r[CR3] & -4096
+		var shift = 39
+		for shift >= 12 {
+			if table < 0 || table > ramSize - PAGE {
+				return PageFault(va, mode, 0)
+			}
+			let ep = (ram + table) as *I64 + ((va >> shift) & 511)
+			let e = *ep
+			if (e & 1) == 0 {
+				return PageFault(va, mode, 0)
+			}
+			rights = rights & (e | CAN_EXEC)
+			if e < 0 {
+				rights = rights & 6
+			}
+			table = e & 0x000FFFFFFFFFF000
+			let leaf = shift == 12 || ((e & 128) != 0 && shift <= 30)
+			if leaf {
+				let mask = (1 << shift) - 1
+				phys = (table & ~mask) | (va & mask & -4096)
+				if (mode & rights) != mode {
+					return PageFault(va, mode, 1)
+				}
+				*ep = e | 32 | ((mode & CAN_WRITE) << 5)
+				// Populate D on the first write even for a page cached on read.
+				if (e & 64) == 0 && (mode & CAN_WRITE) == 0 {
+					rights = rights & ~CAN_WRITE
+				}
+				break
+			}
+			*ep = e | 32
+			shift -= 9
+		}
+	}
+	if phys < 0 || phys > ramSize - PAGE {
+		return PageFault(va, mode, 0)
+	}
+	let idx = ((va >> 12) & TLB_MASK) * 2
+	tlb[idx] = ((va & -4096) ^ r[TLB_KEY]) | TLB_PRESENT | rights
+	tlb[idx + 1] = phys
+	phys + (va & 4095)
+}
+
+fun Physical(va: I64, access: I64) -> I64 {
+	let mode = access | ((r[CS] & 2) << 1)
+	// The tag reuses the sign-extension bits for its generation.
+	if ((va << 16) >> 16) != va {
+		return Walk(va, mode)
+	}
+	let i = ((va >> 12) & TLB_MASK) * 2
+	if (tlb[i] & (-4096 | TLB_PRESENT | mode)) == (((va & -4096) ^ r[TLB_KEY]) | TLB_PRESENT | mode) {
+		return tlb[i + 1] + (va & 4095)
+	}
+	Walk(va, mode)
+}
+
+fun Written(pa: I64) {
+	let page = pa >> 12
+	if stamps[page] != 0i32 {
+		stamps[page] += 1i32
+	}
+	if pa >= FB && pa < FB + FB_BYTES {
+		r[FRAME] += 1
+		Damage(pa, 8)
+	}
+}
+
+fun WrittenRange(pa: I64, bytes: I64) {
+	if pa < FB + FB_BYTES && pa + bytes > FB {
+		Damage(pa, bytes)
+	}
+	var p = pa & -4096
+	for p < pa + bytes {
+		Written(p)
+		p += PAGE
+	}
+}
+
+fun Read(va: I64, n: I64) -> I64 {
+	let p = Physical(va, 0)
+	if p < 0 {
+		return 0
+	}
+	if (p & 4095) + n <= PAGE {
+		return Raw(ram + p, n)
+	}
+	var v = 0
+	var i = 0
+	for i < n {
+		let a = Physical(va + i, 0)
+		if a < 0 {
+			return 0
+		}
+		v = v | ((ram[a] as I64) << (8 * i))
+		i += 1
+	}
+	v
+}
+
+fun Write(va: I64, n: I64, value: I64) {
+	if r[FAULT] != 0 {
+		return
+	}
+	let p = Physical(va, CAN_WRITE)
+	if p < 0 {
+		return
+	}
+	if (p & 4095) + n <= PAGE {
+		PutRaw(ram + p, n, value)
+		Written(p)
+		return
+	}
+	// Check the second page before touching the first one.
+	if Physical(va + n - 1, CAN_WRITE) < 0 {
+		return
+	}
+	var i = 0
+	for i < n {
+		let a = Physical(va + i, CAN_WRITE)
+		if a < 0 {
+			return
+		}
+		ram[a] = (value >> (8 * i)) as U8
+		Written(a)
+		i += 1
+	}
+}
+
+fun Push(value: I64) {
+	Write(r[SP] - 8, 8, value)
+	if r[FAULT] == 0 {
+		r[SP] -= 8
+	}
+}
+
+fun Pop() -> I64 {
+	let v = Read(r[SP], 8)
+	if r[FAULT] == 0 {
+		r[SP] += 8
+	}
+	v
+}

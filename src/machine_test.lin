@@ -1,0 +1,424 @@
+@file:When(BuildTarget.IS_TEST)
+@file:Unsafe
+
+import std.testing
+
+// One instance per process. Keep the large arena alive between tests,
+// but start each test with clean registers, mappings and low memory.
+fun ResetFixture(t: ^testing.Test) {
+	if r as I64 == 0 {
+		t.Assert(Init(95, 0) == 0)
+		t.Assert(Init(96, 513) == 0)
+		t.Assert(Init(96, 16 * PAGE) != 0)
+	}
+	FillBytes(r as *U8, 0i32, PAGE)
+	FillBytes(tlb as *U8, 0i32, (TLB_MASK + 1) * 16)
+	FillBytes(ram, 0i32, 32 * PAGE)
+	FillBytes(dirty, 0i32, 16)
+	r[CS] = 8
+	r[FL] = 2
+	r[LAYERS] = 7
+	Invalidate()
+}
+
+@Test
+fun TestIntegerFlags(t: ^testing.Test) {
+	ResetFixture(t)
+	t.Equal(Arithmetic(ADD, 1, 127, 1), 128)
+	t.Equal(r[FL] & ARITH, OF | SF | AF)
+	t.Equal(Arithmetic(ADD, 1, 255, 1), 0)
+	t.Equal(r[FL] & ARITH, CF | AF | ZF | PF)
+	t.Equal(Arithmetic(INC, 4, 0, 1), 1)
+	t.Equal(r[FL] & CF, CF)
+	t.Equal(Arithmetic(SBB, 8, 0, 0), -1)
+	t.Assert(Condition(2) && !Condition(4) && Condition(12))
+	t.Equal(Arithmetic(ADC, 8, -1, 0), 0)
+	t.Assert(Condition(2) && Condition(4))
+	let old = r[FL]
+	t.Equal(Shift(4, 4, 37, 32), 37)
+	t.Equal(r[FL], old)
+	t.Equal(Shift(7, 1, 128, 1), 192)
+	StoreReg(AX, 8, -1)
+	StoreReg(AH, 1, 0)
+	t.Equal(r[AX], -65281)
+	StoreReg(AX, 4, -1)
+	t.Equal(r[AX], MASK32)
+}
+
+@Test
+fun TestWideAndFloat(t: ^testing.Test) {
+	ResetFixture(t)
+	t.Equal(HighProduct(-1, -1, false), -2)
+	t.Equal(HighProduct(-1, -1, true), 0)
+	r[DX] = 1
+	r[AX] = 1
+	Divide(3, 8, false)
+	t.Equal(r[AX], 0x5555555555555555)
+	t.Equal(r[DX], 2)
+	r[DX] = -1
+	r[AX] = -20
+	Divide(3, 8, true)
+	t.Equal(r[AX], -6)
+	t.Equal(r[DX], -2)
+	Divide(0, 8, true)
+	t.Equal(r[FAULT], -1)
+	t.Equal(r[AX], -6)
+	t.Equal(FloatToInt(-1.75, 8), -1)
+	t.Equal(FloatToInt(2147483648.0, 4), 2147483648)
+	Fcmp(DoubleOf(0x7FF8000000000000), 0.0)
+	t.Equal(r[FL] & ARITH, CF | PF | ZF)
+}
+
+fun TestMapping() {
+	r[CS] = 0x23
+	r[CR3] = PAGE
+	PutRaw(ram + PAGE, 8, 2 * PAGE + 7)
+	PutRaw(ram + 2 * PAGE, 8, 3 * PAGE + 7)
+	PutRaw(ram + 3 * PAGE, 8, 4 * PAGE + 7)
+	Invalidate()
+}
+
+@Test
+fun TestPageWalkAndSplitStore(t: ^testing.Test) {
+	ResetFixture(t)
+	TestMapping()
+	let pte = ram + 4 * PAGE + 6 * 8
+	PutRaw(pte, 8, 5 * PAGE + 7)
+	t.Equal(Physical(6 * PAGE + 17, 0), 5 * PAGE + 17)
+	t.Equal(Raw(pte, 8) & 96, 32)
+	Write(6 * PAGE, 1, 63)
+	t.Equal(Raw(pte, 8) & 96, 96)
+	t.Equal(ram[5 * PAGE], 63u8)
+	Write(7 * PAGE - 1, 2, 0xFFEE)
+	t.Equal(r[FAULT], 14)
+	t.Equal(r[CR2], 7 * PAGE)
+	t.Equal(r[ERR], 6)
+	t.Equal(ram[6 * PAGE - 1], 0u8)
+	r[FAULT] = 0
+	PutRaw(pte, 8, (1 << 63) | 5 * PAGE + 5)
+	Invalidate()
+	t.Equal(Physical(6 * PAGE, CAN_EXEC), -1)
+	t.Equal(r[ERR], 21)
+	r[FAULT] = 0
+	t.Equal(Physical(6 * PAGE, CAN_WRITE), -1)
+	t.Equal(r[ERR], 7)
+	r[FAULT] = 0
+	t.Equal(Read(6 * PAGE, 1), 63)
+	Invalidate()
+	t.Equal(Physical(6 * PAGE | 0x1000000000000, 0), -1)
+	t.Equal(r[FAULT], 13)
+}
+
+@Test
+fun TestVectorFaults(t: ^testing.Test) {
+	ResetFixture(t)
+	TestMapping()
+	PutRaw(ram + 4 * PAGE + 6 * 8, 8, 5 * PAGE + 7)
+	let op = Slot(0)
+	(*op).version = -1
+	(*op).base = AX
+	(*op).index = ZERO
+	(*op).seg = ZERO
+	(*op).disp = 0
+	(*op).a = MEM
+	(*op).b = 0
+	(*op).rex = 0
+	(*op).prefix = 0
+	(*op).sub = 0x11
+	r[XMM] = 42
+	r[XMM + 1] = 43
+	r[AX] = 7 * PAGE - 8
+	Vector(op)
+	t.Equal(r[FAULT], 14)
+	t.Equal(r[CR2], 7 * PAGE)
+	t.Equal(Raw(ram + 6 * PAGE - 8, 8), 0)
+	r[FAULT] = 0
+	(*op).sub = 0x2E
+	r[AX] = 7 * PAGE - 4
+	Vector(op)
+	t.Equal(r[FAULT], 0)
+	(*op).sub = 0x6E
+	(*op).prefix = 0x66
+	r[AX] = 7 * PAGE
+	Vector(op)
+	t.Equal(r[FAULT], 14)
+	t.Equal(r[XMM], 42)
+	t.Equal(r[XMM + 1], 43)
+}
+
+@Test
+fun TestDecodeInvalidation(t: ^testing.Test) {
+	ResetFixture(t)
+	let at = 3 * PAGE - 3
+	Write(at, 1, 0xB8)
+	Write(at + 1, 4, 0x12345678)
+	let split = Decoded(at)
+	t.Equal((*split).version, -1)
+	t.Equal((*split).imm, 0x12345678)
+	Write(at + 3, 2, 0xABCD)
+	t.Equal((*Decoded(at)).imm & MASK32, 0xABCD5678)
+	Write(at + 5, 1, 0xF4)
+	r[IP] = at
+	t.Equal(Run(10), 1)
+	t.Equal(r[AX], 0xABCD5678)
+	t.Equal(r[COUNT], 2)
+	Write(at + 5, 1, 0x90)
+	t.Equal((*Decoded(at + 5)).kind, NOP)
+	t.Equal(Run(0), -1)
+}
+
+@Test
+fun TestBlockDevice(t: ^testing.Test) {
+	ResetFixture(t)
+	let q = 8 * PAGE
+	let header = 10 * PAGE
+	let buf = 11 * PAGE
+	let status = 12 * PAGE
+	PutRaw(ram + q, 8, header)
+	PutRaw(ram + q + 8, 4, 16)
+	PutRaw(ram + q + 12, 4, 0x10001)
+	PutRaw(ram + q + 16, 8, buf)
+	PutRaw(ram + q + 24, 4, 512)
+	PutRaw(ram + q + 28, 4, 0x20001)
+	PutRaw(ram + q + 32, 8, status)
+	PutRaw(ram + q + 40, 4, 1)
+	PutRaw(ram + q + 44, 2, 2)
+	PutRaw(ram + header, 4, 1)
+	PutRaw(ram + header + 8, 8, 8)
+	ram[buf] = 37u8
+	t.Equal(Transfer(q, 0), 1)
+	t.Equal(disk[PAGE], 37u8)
+	t.Equal(Claim(0), 1)
+	t.Equal(Claim(0), -1)
+	// A subsequent write must survive completion of a pending save.
+	ram[buf] = 59u8
+	t.Equal(Transfer(q, 0), 1)
+	Commit(1)
+	t.Equal(Claim(0), 1)
+	Commit(0)
+	t.Equal(Claim(1), 1)
+	Commit(1)
+	t.Equal(Claim(0), -1)
+	PutRaw(ram + header, 4, 0)
+	PutRaw(ram + q + 28, 2, 3)
+	ram[buf] = 0u8
+	t.Equal(Transfer(q, 0), 513)
+	t.Equal(ram[buf], 59u8)
+	PutRaw(ram + header + 8, 8, 1 << 55)
+	t.Equal(Transfer(q, 0), 1)
+	t.Equal(ram[status], 1u8)
+	PutRaw(ram + q + 16, 8, ramSize - 1)
+	t.Equal(Transfer(q, 0), -1)
+}
+
+@Test
+fun TestHostServices(t: ^testing.Test) {
+	ResetFixture(t)
+	t.Assert(Assist() != 0)
+	t.Equal(ServicePort(BUILD_LEAF, 0, 0), 0)
+	TestMapping()
+	PutRaw(ram + 4 * PAGE + 8, 8, 5 * PAGE + 7)
+	t.Equal(ServicePort(BUILD_LEAF, 0, 0), BUILD_LEAF)
+	t.Equal(ServicePort(BUILD_LEAF, PAGE, SOURCE_LIMIT + 1), 0)
+	t.Equal(ServicePort(BUILD_LEAF, 2 * PAGE - 2, 4), 0)
+	t.Equal(r[FAULT], 0)
+	ram[5 * PAGE] = 99u8
+	t.Equal(ServicePort(BUILD_LEAF, PAGE, 4), 1)
+	t.Equal(ServicePort(BOARD_LEAF, 0, 0), 0)
+	EnableBoard()
+	t.Equal(ServicePort(BOARD_LEAF, 0, 0), BOARD_LEAF)
+	t.Equal(ServicePort(BOARD_LEAF, PAGE, 4), 0)
+	t.Equal(ServicePort(BOARD_LEAF, PAGE, BOARD_BYTES), -2)
+	t.Equal(Reply(0, 1), -1)
+	t.Equal(Request(), 4)
+	t.Equal(mailbox[0], 99u8)
+	t.Equal(Request(), 0)
+	t.Equal(ServicePort(PNG_LEAF, 1, 0), -1)
+	mailbox[0] = 72u8
+	t.Equal(Reply(0, 1), 0)
+	t.Equal(ServicePort(BUILD_LEAF, 1, 0), 4)
+	r[CR3] = 2 * PAGE
+	t.Equal(ServicePort(BUILD_LEAF, PAGE, -1), -1)
+	r[CR3] = PAGE
+	t.Equal(ServicePort(BUILD_LEAF, PAGE, -1), 1)
+	t.Equal(ram[5 * PAGE], 72u8)
+	t.Equal(ServicePort(BUILD_LEAF, PAGE, 4), 1)
+	t.Equal(Request(), 4)
+	t.Equal(Reply(0, 2), 0)
+	r[TICKS] += 5000000000
+	// An invalid new buffer must not reassign the old reply.
+	t.Equal(ServicePort(PNG_LEAF, 2 * PAGE - 1, 4), 0)
+	t.Equal(ServicePort(PNG_LEAF, 1, 0), -1)
+	t.Equal(ServicePort(BUILD_LEAF, 1, 0), -1)
+	t.Equal(ServicePort(PNG_LEAF, PAGE, 4), 1)
+	t.Equal(Request(), 4)
+	t.Equal(Reply(1, 1), 0)
+	t.Equal(ServicePort(PNG_LEAF, 0, -1), 1)
+	t.Equal(ServicePort(PNG_LEAF, 1, 0), -1)
+}
+
+@Test
+fun TestPixelKernels(t: ^testing.Test) {
+	ResetFixture(t)
+	let src = ram + 18 * PAGE + 3
+	let dst = ram + 19 * PAGE + 1
+	var i = 0
+	for i < 136 {
+		src[i] = (i * 21 + 43) as U8
+		i += 1
+	}
+	dst[136] = 91u8
+	MaskedCopy(dst, src, 136, 0x00FFFFFF00FFFFFF)
+	i = 0
+	for i < 136 {
+		t.Equal(dst[i], if (i & 3) == 3 { 0u8 } else { src[i] })
+		i += 1
+	}
+	t.Equal(dst[136], 91u8)
+	ClearDamage()
+	// Two separate writes bound an unaligned seven-pixel by two-row rect.
+	let start = FB + 4 * (FB_WIDTH * 10 + 3)
+	Damage(start, 4)
+	Damage(start + 4 * (FB_WIDTH + 6), 4)
+	i = 0
+	for i < 14 {
+		let p = ram + start + 4 * (i / 7 * FB_WIDTH + i % 7)
+		PutRaw(p, 4, 0x7135AA00 + i)
+		i += 1
+	}
+	let out = ConvertRect() as *U32
+	i = 0
+	for i < 14 {
+		t.Equal(out[i], (0xFF00AA35 + (i << 16)) as U32)
+		i += 1
+	}
+	ClearDamage()
+}
+
+@Test
+fun TestDamageAndMouse(t: ^testing.Test) {
+	ResetFixture(t)
+	ClearDamage()
+	Damage(FB + 4 * FB_WIDTH - 1, 2)
+	t.Equal(displayTop, 0)
+	t.Equal(displayBottom, 2)
+	t.Equal(displayLeft, 0)
+	t.Equal(displayRight, FB_WIDTH)
+	ClearDamage()
+	r[MOUSE_MODE] = 2
+	Pointer(0, 0, 0, 0)
+	Pointer(3, 4, 0, 0)
+	Pointer(3, 4, 1, 0)
+	Pointer(8, 9, 1, 0)
+	Pointer(8, 9, 0, 0)
+	t.Equal(r[MOUSE_TAIL], 3)
+	t.Equal(r[POINTERS + 6], 1)
+	t.Equal(r[POINTERS + 10], 0)
+}
+
+@Test
+fun TestSplitLoopBudget(t: ^testing.Test) {
+	ResetFixture(t)
+	t.Assert(PrepareCompiler())
+	// CMP ends two bytes before the boundary. The JGE displacement
+	// crosses it. Copy DWORDs until SI == DI.
+	let code: List[U8] = [
+		0x48, 0x39, 0xfe, 0x0f, 0x8d, 17, 0, 0, 0, 0x48, 0x89, 0xf1, 0x41, 0x8b, 0x04, 0x88, 0x41,
+		0x89, 0x04, 0x89, 0x48, 0x83, 0xc6, 1, 0xeb, 0xe6, 0xf4,
+	]
+	let start = 14 * PAGE - 5
+	var i = 0
+	for i < code.Len() {
+		Write(start + i, 1, code[i] as I64)
+		i += 1
+	}
+	r[8] = 16 * PAGE + 35
+	r[9] = 17 * PAGE + 11
+	r[DI] = 29
+	r[IP] = start
+	i = 0
+	for i < 29 {
+		Write(r[8] + 4 * i, 4, i * 65537 + 11)
+		i += 1
+	}
+	t.Equal(Run(7), 0)
+	let before: List[I64] = []
+	i = 0
+	for i < 18 {
+		before.Push(r[i])
+		i += 1
+	}
+	t.Equal(Run(119), 0)
+	let expected: List[I64] = []
+	i = 0
+	for i < 18 {
+		expected.Push(r[i])
+		r[i] = before[i]
+		i += 1
+	}
+	FillBytes(ram + r[9] + 4, 0i32, 28 * 4)
+	r[COUNT] = 7
+	t.Assert(BoundaryLoop(Decoded(start), 128))
+	t.Equal(r[COUNT], 126)
+	i = 0
+	for i < 18 {
+		t.Equal(r[i], expected[i])
+		t.Equal(Read(r[9] + 4 * i, 4), i * 65537 + 11)
+		i += 1
+	}
+	t.Equal(Read(r[9] + 72, 4), 0)
+	t.Equal(Run(7), 0)
+	Write(start + 9, 1, 0x90)
+	t.Assert(!BoundaryLoop(Decoded(start), 300))
+}
+
+@Test
+fun TestLinkRecycling(t: ^testing.Test) {
+	ResetFixture(t)
+	t.Assert(PrepareCompiler())
+	let pc = 18 * PAGE
+	Write(pc, 1, 0x90)
+	let op = Decoded(pc)
+	let e = batch
+	(*e).pc = pc
+	(*e).phys = pc
+	(*e).version = (*op).version
+	(*e).length = 1
+	(*e).id = 1
+	nBatch = 1
+	Install()
+	t.Assert(Lookup(op) as I64 != 0)
+	r[EXEC_PAGE] = pc >> 12
+	Remember(e)
+	let index = FrontIndex(pc) * 8
+	t.Equal(front[index + 4], 1)
+	(*e).pc += 256
+	(*e).phys += 256
+	nBatch = 1
+	Install()
+	t.Equal(front[index + 4], 0)
+	t.Equal(Lookup(op) as I64, 0)
+}
+
+@Test
+fun TestImageRanges(t: ^testing.Test) {
+	ResetFixture(t)
+	t.Equal(Media(MEDIA_LIMIT + 1), 0)
+	t.Assert(Media(PAGE) != 0)
+	FillBytes(staging, 0i32, PAGE)
+	t.Equal(LoadDesktop(PAGE), -11)
+	t.Equal(Overlay(-1), -1)
+	t.Equal(Overlay(diskSize / PAGE), -1)
+	r[RANGES] = 2 * PAGE
+	r[RANGES + 1] = PAGE
+	r[LAYERS] = 6
+	t.Equal(Overlap(PAGE, PAGE, 3), 0)
+	t.Equal(Overlap(PAGE, PAGE + 1, 3), 1)
+	staging[0] = 90u8
+	t.Equal(Overlay(2), 0)
+	staging[0] = 50u8
+	t.Equal(Supply(1, PAGE - 1), -1)
+	t.Equal(Supply(1, PAGE), 0)
+	t.Equal(disk[2 * PAGE], 90u8)
+	t.Equal(Overlap(2 * PAGE, PAGE, 3), 0)
+}

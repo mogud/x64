@@ -1,0 +1,101 @@
+@file:Unsafe
+
+// The LinOS driver submits one header, one contiguous bounce buffer and
+// one status byte. Validate all descriptor ranges before DMA.
+fun Inside(offset: I64, len: I64, capacity: I64) -> Bool {
+	offset >= 0 && len >= 0 && offset <= capacity && len <= capacity - offset
+}
+
+fun Transfer(q: I64, head: I64) -> I64 {
+	if head < 0 || head >= 128 {
+		return -1
+	}
+	let h = ram + q + head * 16
+	let hdr = Raw(h, 8)
+	let second = Raw(h + 14, 2)
+	if Raw(h + 12, 2) != 1 || Raw(h + 8, 4) < 16 || !Inside(hdr, 16, ramSize) || second >= 128 {
+		return -1
+	}
+	let d = ram + q + second * 16
+	let buf = Raw(d, 8)
+	let n = Raw(d + 8, 4)
+	let third = Raw(d + 14, 2)
+	if (Raw(d + 12, 2) & 1) == 0 || !Inside(buf, n, ramSize) || third >= 128 {
+		return -1
+	}
+	let s = ram + q + third * 16
+	let status = Raw(s, 8)
+	if Raw(s + 12, 2) != 2 || Raw(s + 8, 4) < 1 || !Inside(status, 1, ramSize) {
+		return -1
+	}
+	let ty = Raw(ram + hdr, 4)
+	let lba = Raw(ram + hdr + 8, 8)
+	let pos = lba * 512
+	if lba < 0 || lba >= diskSize / 512 || !Inside(pos, n, diskSize) || n == 0 || (n & 511) != 0 {
+		Written(status)
+		ram[status] = 1u8
+		return 1
+	}
+	if r[LAYERS] != 7 {
+		let id = Overlap(pos, n, PARTS)
+		if id != 0 {
+			r[MISSING] = id
+			return 0
+		}
+	}
+	Written(status)
+	if ty == 0 && Raw(d + 12, 2) == 3 {
+		CopyBytes(ram + buf, disk + pos, n)
+		WrittenRange(buf, n)
+		ram[status] = 0u8
+		return n + 1
+	}
+	if ty == 1 && Raw(d + 12, 2) == 1 {
+		CopyBytes(disk + pos, ram + buf, n)
+		var page = pos >> 12
+		for page <= ((pos + n - 1) >> 12) {
+			dirty[page] = 1u8
+			page += 1
+		}
+		r[DISK_SEQ] += 1
+		ram[status] = 0u8
+		return 1
+	}
+	ram[status] = 2u8
+	1
+}
+
+fun DiskNotify() {
+	let q = r[QUEUE]
+	if q == 0 || !Inside(q, 8192, ramSize) || (r[VQ_STATUS] & 4) == 0 {
+		Fail(12, q)
+		return
+	}
+	let avail = ram + q + 2048
+	let used = ram + q + 4096
+	let pending = Raw(avail + 2, 2) - r[VQ_INDEX] & 65535
+	if pending > 128 {
+		Fail(12, pending)
+		return
+	}
+	var i = 0
+	for i < pending {
+		let idx = r[VQ_INDEX] & 127
+		let head = Raw(avail + 4 + idx * 2, 2)
+		let bytes = Transfer(q, head)
+		if bytes == 0 {
+			return
+		}
+		if bytes < 0 {
+			Fail(13, head)
+			return
+		}
+		PutRaw(used + 4 + idx * 8, 4, head)
+		PutRaw(used + 8 + idx * 8, 4, bytes)
+		r[VQ_INDEX] = r[VQ_INDEX] + 1 & 65535
+		PutRaw(used + 2, 2, r[VQ_INDEX])
+		Written(q + 4096)
+		r[VQ_ISR] = 1
+		i += 1
+	}
+}

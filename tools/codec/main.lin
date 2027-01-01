@@ -1,0 +1,67 @@
+@file:Unsafe
+
+// The same LinOS decoder, linked separately for a bounded, disposable
+// Wasm heap. No browser codec, host FS or network imports.
+import draw
+import core.mem
+
+@Extern("__lin_wasm_alloc")
+fun Alloc(n: I64) -> *U8
+
+unsafe var outputPtr: I64 = 0
+unsafe var outputLen: I64 = 0
+
+@Export("input")
+pub fun Input(n: I64) -> I64 {
+	if n < 24 || n > 2097152 {
+		return 0
+	}
+	Alloc(n) as I64
+}
+
+@Export("size")
+pub fun Size() -> I64 {
+	outputLen
+}
+
+@Export("result")
+pub fun Result() -> I64 {
+	outputPtr
+}
+
+fun BigEndian(p: *U8) -> I64 {
+	((p[0] as I64) << 24) | ((p[1] as I64) << 16) | ((p[2] as I64) << 8) | (p[3] as I64)
+}
+
+@Export("decode")
+pub fun Decode(ptr: I64, len: I64) -> I64 {
+	if ptr <= 0 || len < 24 || len > 2097152 {
+		return 2
+	}
+	let p = ptr as *U8
+	let w = BigEndian(p + 16)
+	let h = BigEndian(p + 20)
+	if w < 1 || w > 4096 || h < 1 || h > 4096 || w * h > 2097152 {
+		return 2
+	}
+	let data = List[U8].WithCapacity(len)
+	data.SetLen(len)
+	fixed (data) {
+		mem.Move(data.AsPtr(), p, len)
+	}
+	let image = match draw.DecodePngBytes(data.AsSlice()) {
+		.Ok(v) => v
+		.Err(_) => return 2
+	}
+	let pixels = image.rgba
+	if image.width as I64 != w || image.height as I64 != h || pixels.Len() != w * h * 4 {
+		return 2
+	}
+	outputLen = pixels.Len()
+	let dest = Alloc(outputLen)
+	fixed (pixels) {
+		mem.Move(dest, pixels.AsPtr(), outputLen)
+	}
+	outputPtr = dest as I64
+	0
+}

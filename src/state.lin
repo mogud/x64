@@ -1,0 +1,157 @@
+@file:Unsafe
+
+// One CPU per instance. Its public register file is shared with generated
+// WebAssembly. All registers hold bit patterns. Width is expressed in bytes.
+const AX = 0
+const CX = 1
+const DX = 2
+const BX = 3
+const SP = 4
+const BP = 5
+const SI = 6
+const DI = 7
+const IP = 16
+const FL = 17
+const CR3 = 18
+const CR2 = 19
+const CS = 20
+const SS = 21
+const GS = 22
+const FS = 23
+const KGS = 24
+const IDT = 25
+const GDT = 26
+const TSS = 27
+const LSTAR = 28
+const FMASK = 29
+const STAR = 30
+const EFER = 31
+const XMM = 32 // 16 XMM registers, two words apiece
+const FAULT = 64
+const ERR = 65
+const STOP = 66
+const TICKS = 67
+const COUNT = 68
+const EXITS = 69
+const TLB_KEY = 70
+const PIC = 71
+const FUEL = 72
+const HALT = 73
+const IRQ_DELAY = 74
+const SERIAL_N = 75
+const FRAME = 76
+const DISK_SEQ = 77
+const REASON = 78
+const IDT_LIMIT = 79
+const GDT_LIMIT = 80
+const CR0 = 81
+const CR4 = 82
+const ZERO = 83 // read-only zero register for optional components
+const MXCSR = 84
+const RETRY = 85
+const TRANSLATED = 86
+const BULK = 87
+const JIT_ENTRIES = 88
+const JIT_BYTES = 89
+
+const CF = 1
+const PF = 4
+const AF = 16
+const ZF = 64
+const SF = 128
+const IF_BIT = 512
+const DF = 1024
+const OF = 2048
+const ARITH = 2261 // CF | PF | AF | ZF | SF | OF
+const MASK32 = 0xFFFFFFFF
+const MB = 1048576
+const PAGE = 4096
+const FB = 0x400000
+const FB_WIDTH = 1280
+const FB_HEIGHT = 800
+const FB_BYTES = 4096000
+const SERIAL_CAP = 65536
+const TLB_MASK = 65535
+const RAM_MIN = 96
+const RAM_MAX = 1024
+
+unsafe var r: *I64 = 0 as *I64
+unsafe var ram: *U8 = 0 as *U8
+unsafe var ramSize: I64 = 0
+unsafe var tlb: *I64 = 0 as *I64
+unsafe var stamps: *I32 = 0 as *I32
+unsafe var rom: *U8 = 0 as *U8
+unsafe var disk: *U8 = 0 as *U8
+unsafe var diskSize: I64 = 0
+unsafe var dirty: *U8 = 0 as *U8
+unsafe var serial: *U8 = 0 as *U8
+unsafe var history: *I64 = 0 as *I64
+
+@Export("init")
+pub fun Init(mib: I64, driveSize: I64) -> I64 {
+	if mib < RAM_MIN || mib > RAM_MAX || driveSize < 0 || driveSize > 256 * MB ||
+			(driveSize & 511) != 0 || r as I64 != 0 {
+		return 0
+	}
+	r = Reserve(4096) as *I64
+	if r as I64 == 0 {
+		return 0
+	}
+	ramSize = mib * MB
+	diskSize = driveSize
+	ram = Reserve(ramSize)
+	disk = Reserve(driveSize + 8)
+	rom = Reserve(8 * MB)
+	serial = Reserve(SERIAL_CAP)
+	history = Reserve(8192) as *I64
+	dirty = Reserve((driveSize + PAGE - 1) / PAGE + 8)
+	tlb = Reserve((TLB_MASK + 1) * 16) as *I64
+	stamps = Reserve(ramSize / PAGE * 4) as *I32
+	if ram as I64 == 0 || disk as I64 == 0 || rom as I64 == 0 || serial as I64 == 0 ||
+			history as I64 == 0 || tlb as I64 == 0 || dirty as I64 == 0 || stamps as I64 == 0 {
+		return 0
+	}
+	if !CacheInit() {
+		return 0
+	}
+	r[FL] = 2
+	r[CS] = 8
+	r[SS] = 16
+	r[EFER] = 0x500
+	r[CR0] = 0x80010033
+	r[CR4] = 0x620
+	r[MXCSR] = 0x1F80
+	r[LAYERS] = 7
+	Invalidate()
+	r as I64
+}
+
+// Image transfer ports. Kernel PE <= 6 MiB, PAL <= 2 MiB.
+@Export("buffer")
+pub fun Buffer(which: I64) -> I64 {
+	match which {
+		0 => ram as I64
+		1 => disk as I64
+		2 => rom as I64
+		3 => (rom + 6 * MB) as I64
+		4 => serial as I64
+		5 => (ram + FB) as I64
+		6 => dirty as I64
+		7 => history as I64
+		8 => tlb as I64
+		9 => stamps as I64
+		10 => output as I64
+		_ => 0
+	}
+}
+
+fun Fail(code: I64, detail: I64) {
+	if r[STOP] == 0 {
+		r[STOP] = code
+		r[REASON] = detail
+	}
+}
+
+fun Flag(on: Bool, mask: I64) -> I64 {
+	if on { mask } else { 0 }
+}

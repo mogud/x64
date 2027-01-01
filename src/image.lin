@@ -1,0 +1,153 @@
+@file:Unsafe
+
+// The boot stream consists of a small fixed header, EFI and PAL bytes,
+// followed by monotonically ordered runs of non-empty 4 KiB disk pages.
+// Three omitted file ranges can be faulted in later by the block device.
+const MISSING = 115
+const LAYERS = 116
+const RANGES = 117
+const MEDIA_LIMIT = 64 * MB
+const PARTS = 3
+
+unsafe var staging: *U8 = 0 as *U8
+unsafe var staged: I64 = 0
+
+@Export("media")
+pub fun Media(size: I64) -> I64 {
+	if r as I64 == 0 || size < 1 || size > MEDIA_LIMIT {
+		return 0
+	}
+	if staging as I64 == 0 {
+		staging = Reserve(MEDIA_LIMIT)
+	}
+	staged = size
+	staging as I64
+}
+
+fun Overlap(offset: I64, len: I64, count: I64) -> I64 {
+	var i = 0
+	for i < count {
+		let base = r[RANGES + 2 * i]
+		let bytes = r[RANGES + 2 * i + 1]
+		if (r[LAYERS] & (1 << i)) == 0 && offset < base + bytes && base < offset + len {
+			return i + 1
+		}
+		i += 1
+	}
+	0
+}
+
+@Export("load")
+pub fun LoadDesktop(n: I64) -> I64 {
+	let src = staging
+	if src as I64 == 0 || n != staged || n < 56 || r[COUNT] != 0 {
+		return -10
+	}
+	if Raw(src, 4) != 0x49343658 || Raw(src + 4, 4) != 1 || Raw(src + 8, 4) != diskSize ||
+			Raw(src + 20, 4) != PARTS {
+		return -11
+	}
+	let kernel = Raw(src + 12, 4)
+	let pal = Raw(src + 16, 4)
+	if kernel < 256 || kernel > 6 * MB || pal < 1 || pal > 2 * MB || kernel + pal + 56 > n {
+		return -12
+	}
+	var i = 0
+	r[LAYERS] = 0
+	for i < PARTS {
+		let a = Raw(src + 24 + i * 8, 4)
+		let len = Raw(src + 28 + i * 8, 4)
+		if !Inside(a, len, diskSize) || len < PAGE || ((a | len) & 4095) != 0 || Overlap(a, len, i) != 0 {
+			return -13
+		}
+		r[RANGES + i * 2] = a
+		r[RANGES + i * 2 + 1] = len
+		i += 1
+	}
+	CopyBytes(rom, src + 48, kernel)
+	CopyBytes(rom + 6 * MB, src + 48 + kernel, pal)
+	var pos = 48 + kernel + pal
+	var end = 0
+	for pos + 8 <= n {
+		let at = Raw(src + pos, 4)
+		let len = Raw(src + pos + 4, 4)
+		pos += 8
+		if len == 0 && at == 0 && pos == n {
+			return Boot(kernel, pal)
+		}
+		if at < end || len == 0 || ((at | len) & 4095) != 0 || !Inside(at, len, diskSize) ||
+				!Inside(pos, len, n) || Overlap(at, len, PARTS) != 0 {
+			return -14
+		}
+		CopyBytes(disk + at, src + pos, len)
+		pos += len
+		end = at + len
+	}
+	-15
+}
+
+@Export("supply")
+pub fun Supply(id: I64, bytes: I64) -> I64 {
+	if staging as I64 == 0 || id < 1 || id > PARTS || bytes != staged {
+		return -1
+	}
+	let slot = RANGES + (id - 1) * 2
+	if bytes == 0 || bytes != r[slot + 1] {
+		return -2
+	}
+	// Preserve persisted edits even when an optional file was overwritten
+	// or freed on a previous boot. No host write can revert the overlay.
+	var pos = 0
+	for pos < bytes {
+		let at = r[slot] + pos
+		if dirty[at >> 12] == 0u8 {
+			CopyBytes(disk + at, staging + pos, PAGE)
+		}
+		pos += PAGE
+	}
+	r[LAYERS] = r[LAYERS] | (1 << (id - 1))
+	if r[MISSING] == id {
+		r[MISSING] = 0
+		DiskNotify()
+	}
+	0
+}
+
+// Dirty states: 0 pristine, 1 modified, 2 durable, 3 pending transaction.
+@Export("overlay")
+pub fun Overlay(page: I64) -> I64 {
+	let at = page * PAGE
+	if staging as I64 == 0 || staged != PAGE || r[COUNT] != 0 || page < 0 || page >= diskSize / PAGE {
+		return -1
+	}
+	CopyBytes(disk + at, staging, PAGE)
+	dirty[page] = 2u8
+	0
+}
+
+@Export("claim")
+pub fun Claim(start: I64) -> I64 {
+	var i = start
+	if i < 0 {
+		return -1
+	}
+	for i < diskSize / PAGE {
+		if dirty[i] == 1u8 {
+			dirty[i] = 3u8
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+@Export("commit")
+pub fun Commit(ok: I64) {
+	var i = 0
+	for i < diskSize / PAGE {
+		if dirty[i] == 3u8 {
+			dirty[i] = if ok == 1 { 2u8 } else { 1u8 }
+		}
+		i += 1
+	}
+}

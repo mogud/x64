@@ -1,0 +1,210 @@
+@file:Unsafe
+
+// Keep the most recent operands in Wasm locals. A following instruction
+// often overwrites EFLAGS before any consumer observes them. Full flags
+// are still reconstructed at every possible exit, including memory faults.
+const W_LEFT = 21
+const W_RIGHT = 22
+const W_MLEFT = 23
+const W_MRIGHT = 24
+unsafe var lazyKind: I64 = 0
+unsafe var lazyWidth: I64 = 0
+unsafe var lazyShift: I64 = 0
+unsafe var lazyProduct: I64 = 0
+
+fun FlushFlags() {
+	if lazyKind != 0 {
+		Const64(if lazyKind == SHIFT {
+			lazyShift
+		} else {
+			lazyKind
+		})
+		Const64(lazyWidth)
+		GetLocal(W_LEFT)
+		GetLocal(W_RIGHT)
+		Invoke(if lazyKind == SHIFT { FN_SHIFT } else { FN_ALU })
+		Emit(0x1A)
+	}
+	if lazyProduct != 0 {
+		GetLocal(W_MLEFT)
+		GetLocal(W_MRIGHT)
+		Const64(lazyProduct)
+		Const64(0)
+		Invoke(FN_MUL)
+		Emit(0x1A)
+	}
+}
+
+fun NeedFlags() {
+	FlushFlags()
+	lazyKind = 0
+	lazyProduct = 0
+}
+
+fun LazyOpcode(k: I64) -> I64 {
+	if k == ADD {
+		return 0x7C
+	}
+	if k == SUB || k == CMP {
+		return 0x7D
+	}
+	if k == AND || k == TEST {
+		return 0x83
+	}
+	if k == OR {
+		return 0x84
+	}
+	if k == SHIFT {
+		if lazyShift == 5 {
+			return 0x88
+		}
+		if lazyShift == 7 {
+			return 0x87
+		}
+		return 0x86
+	}
+	0x85
+}
+
+fun EmitArithmetic(o: *Op) {
+	let k = (*o).kind
+	let a = (*o).a
+	let b = (*o).b
+	let w = (*o).w
+	if k == INC || k == DEC || k == ADC || k == SBB {
+		NeedFlags()
+		Const64(k)
+		Const64(w)
+		Source(o, a, w)
+		if k == INC || k == DEC {
+			Const64(1)
+		} else {
+			Source(o, b, w)
+		}
+		Invoke(FN_ALU)
+		Destination(a, w)
+		return
+	}
+	lazyKind = if k == NEG { SUB } else { k }
+	lazyWidth = w
+	lazyProduct = 0
+	if k == NEG {
+		Const64(0)
+		TeeLocal(W_LEFT)
+		Source(o, a, w)
+	} else {
+		Source(o, a, w)
+		TeeLocal(W_LEFT)
+		Source(o, b, w)
+	}
+	if k == CMP || k == TEST {
+		SetLocal(W_RIGHT)
+		Emit(0x1A)
+	} else {
+		TeeLocal(W_RIGHT)
+		Emit(LazyOpcode(lazyKind))
+		Destination(a, w)
+	}
+}
+
+fun EmitShift(o: *Op) {
+	let sub = (*o).sub
+	let w = (*o).w
+	let a = (*o).a
+	let b = (*o).b
+	let n = (*o).imm & (if w == 8 { 63 } else { 31 })
+	if b != IMM || sub < 4 || n == 0 {
+		NeedFlags()
+		Const64(sub)
+		Const64(w)
+		Source(o, a, w)
+		Source(o, b, 1)
+		Invoke(FN_SHIFT)
+		Destination(a, w)
+		return
+	}
+	lazyKind = SHIFT
+	lazyWidth = w
+	lazyShift = sub
+	lazyProduct = 0
+	Source(o, a, w)
+	TeeLocal(W_LEFT)
+	if sub == 7 {
+		ExtendSign(w)
+	}
+	Const64(n)
+	TeeLocal(W_RIGHT)
+	Emit(LazyOpcode(SHIFT))
+	Destination(a, w)
+}
+
+fun EmitMultiply(o: *Op) {
+	// IMUL replaces CF/OF. The other four flags follow the same model
+	// as the interpreter, so their previous lazy producer stays live.
+	let w = (*o).w
+	lazyProduct = w
+	Source(o, (*o).b, w)
+	TeeLocal(W_MLEFT)
+	if (*o).sub == 0 {
+		GetLocal((*o).a)
+	} else {
+		Const64((*o).imm)
+	}
+	TeeLocal(W_MRIGHT)
+	Emit(0x7E)
+	Destination((*o).a, w)
+}
+
+fun EmitCondition(cc: I64) {
+	if lazyKind == CMP && lazyProduct == 0 && ((cc >= 2 && cc <= 7) || cc >= 12) {
+		let signed = cc >= 12
+		GetLocal(W_LEFT)
+		if signed {
+			ExtendSign(lazyWidth)
+		}
+		GetLocal(W_RIGHT)
+		if signed {
+			ExtendSign(lazyWidth)
+		}
+		let op = match cc {
+			2 => 0x54
+			3 => 0x5A
+			4 => 0x51
+			5 => 0x52
+			6 => 0x58
+			7 => 0x56
+			12 => 0x53
+			13 => 0x59
+			14 => 0x57
+			_ => 0x55
+		}
+		Emit(op)
+		return
+	}
+	if lazyKind != 0 && lazyProduct == 0 {
+		let logic = lazyKind == TEST || lazyKind == AND || lazyKind == OR || lazyKind == XOR
+		if cc == 4 || cc == 5 || cc == 8 || cc == 9 || (logic && (cc == 6 || cc == 7 || cc >= 12)) {
+			GetLocal(W_LEFT)
+			if lazyKind == SHIFT && lazyShift == 7 {
+				ExtendSign(lazyWidth)
+			}
+			GetLocal(W_RIGHT)
+			Emit(LazyOpcode(lazyKind))
+			if cc < 8 {
+				Truncate(lazyWidth)
+				Emit(0x50)
+			} else {
+				ExtendSign(lazyWidth)
+				Const64(0)
+				Emit(if cc >= 14 { 0x57 } else { 0x53 })
+			}
+			if (cc & 1) != 0 {
+				Emit(0x45)
+			}
+			return
+		}
+	}
+	NeedFlags()
+	Const64(cc)
+	Invoke(FN_CC)
+}

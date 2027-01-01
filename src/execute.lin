@@ -1,0 +1,294 @@
+@file:Unsafe
+
+fun Execute(o: *Op) {
+	let k = (*o).kind
+	let w = (*o).w
+	let a = (*o).a
+	let b = (*o).b
+	r[IP] = (*o).next
+	if k == MOV {
+		WriteOp(o, a, w, ReadOp(o, b, w))
+	} else if k == LEA {
+		StoreReg(a, w, Address(o))
+	} else if k == JUMP {
+		r[IP] = ReadOp(o, a, 8)
+	} else if k == BRANCH {
+		if Condition((*o).sub) {
+			r[IP] = (*o).imm
+		}
+	} else if k == LOAD_Z || k == LOAD_S {
+		let n = (*o).sub
+		let v = ReadOp(o, b, n)
+		WriteOp(o, a, w, if k == LOAD_Z { v } else { Signed(v, n) })
+	} else if k >= ADD && k <= TEST {
+		let x = ReadOp(o, a, w)
+		let y = ReadOp(o, b, w)
+		let v = Arithmetic(k, w, x, y)
+		if k != CMP && k != TEST {
+			WriteOp(o, a, w, v)
+		}
+	} else if k == CALL {
+		let target = ReadOp(o, a, 8)
+		Push((*o).next)
+		r[IP] = target
+	} else if k == RET {
+		let target = Pop()
+		if r[FAULT] != 0 {
+			return
+		}
+		r[SP] += (*o).imm
+		r[IP] = target
+	} else if k == PUSH {
+		Push(ReadOp(o, a, 8))
+	} else if k == POP {
+		let sp = r[SP]
+		WriteOp(o, a, 8, Pop())
+		if r[FAULT] != 0 {
+			r[SP] = sp
+		}
+	} else if k == SET {
+		WriteOp(o, a, 1, Flag(Condition((*o).sub), 1))
+	} else if k == CMOV {
+		let v = ReadOp(o, b, w)
+		if Condition((*o).sub) {
+			WriteOp(o, a, w, v)
+		}
+	} else if k == SHIFT {
+		let v = ReadOp(o, a, w)
+		WriteOp(o, a, w, Shift((*o).sub, w, v, ReadOp(o, b, 1)))
+	} else if k == MUL {
+		let x = ReadOp(o, b, w)
+		let y = if (*o).sub != 0 { (*o).imm } else { r[a] }
+		let v = Multiply(x, y, w, true, false)
+		WriteOp(o, a, w, v)
+	} else if k == INC || k == DEC {
+		let v = Arithmetic(k, w, ReadOp(o, a, w), 1)
+		WriteOp(o, a, w, v)
+	} else if k == NEG {
+		let v = Arithmetic(SUB, w, 0, ReadOp(o, a, w))
+		WriteOp(o, a, w, v)
+	} else if k == NOT {
+		WriteOp(o, a, w, ~ReadOp(o, a, w))
+	} else if k == SIGN {
+		if (*o).sub == 0x99 {
+			StoreReg(DX, w, Signed(r[AX], w) >> 63)
+		} else {
+			StoreReg(AX, w, Signed(r[AX], w / 2))
+		}
+	} else if k == WIDE {
+		let v = ReadOp(o, a, w)
+		if r[FAULT] != 0 {
+			return
+		}
+		if (*o).sub >= 6 {
+			Divide(v, w, (*o).sub == 7)
+		} else {
+			_ = Multiply(r[AX] & Mask(w), v, w, (*o).sub == 5, true)
+		}
+	} else if k == XCHG {
+		let x = ReadOp(o, a, w)
+		let y = ReadOp(o, b, w)
+		WriteOp(o, a, w, y)
+		WriteOp(o, b, w, x)
+	} else if k == VECTOR {
+		Vector(o)
+	} else if k == STRING {
+		StringOp(o)
+	} else if k == SPECIAL {
+		Special(o)
+	} else if k == PORT {
+		if (r[CS] & 3) != 0 {
+			r[FAULT] = 13
+			r[ERR] = 0
+			return
+		}
+		let port = ReadOp(o, b, 2)
+		if (*o).sub == 0 {
+			StoreReg(AX, w, InPort(port, w))
+		} else {
+			OutPort(port, w, r[AX] & Mask(w))
+		}
+	} else if k == BIT {
+		BitOperation(o)
+	} else if k != NOP {
+		Fail(1, (*o).pc)
+	}
+}
+
+fun StringOp(o: *Op) {
+	let op = (*o).sub
+	let rep = (*o).prefix == 0xF2 || (*o).prefix == 0xF3
+	let w = (*o).w
+	let step = if (r[FL] & DF) == 0 { w } else { -w }
+	var count = if rep { r[CX] } else { 1 }
+	var budget = 65536
+	for count != 0 && budget > 0 {
+		let from = r[(*o).seg] + r[SI]
+		let to = r[DI]
+		var n = 1
+		if step > 0 && count > 1 && (op == 0xA4 || (op == 0xAA && w == 1)) {
+			var bytes = PAGE - (to & 4095)
+			let sourceSpan = PAGE - (from & 4095)
+			if op == 0xA4 && bytes > sourceSpan {
+				bytes = sourceSpan
+			}
+			n = bytes / w
+			if n > count {
+				n = count
+			}
+			if n > 1 {
+				let d = Physical(to, CAN_WRITE)
+				if d < 0 {
+					return
+				}
+				if op == 0xA4 {
+					let s = Physical(from, 0)
+					if s < 0 {
+						return
+					}
+					if d > s && d - s < n * w {
+						n = 1
+					} else {
+						CopyBytes(ram + d, ram + s, n * w)
+					}
+				} else {
+					FillBytes(ram + d, r[AX] as I32, n)
+				}
+				if n > 1 {
+					Written(d)
+					if d >= FB && d < FB + FB_BYTES {
+						Damage(d, n * w)
+					}
+				}
+			}
+		}
+		if n <= 1 {
+			n = 1
+			if op == 0xA4 {
+				Write(to, w, Read(from, w))
+			} else if op == 0xAA {
+				Write(to, w, r[AX])
+			} else if op == 0xAC {
+				StoreReg(AX, w, Read(from, w))
+			} else {
+				let a = if op == 0xA6 {
+					Read(from, w)
+				} else {
+					r[AX] & Mask(w)
+				}
+				_ = Arithmetic(CMP, w, a, Read(to, w))
+			}
+			if r[FAULT] != 0 {
+				return
+			}
+		}
+		if op == 0xA4 || op == 0xA6 || op == 0xAC {
+			r[SI] += step * n
+		}
+		if op != 0xAC {
+			r[DI] += step * n
+		}
+		count -= n
+		budget -= n * w
+		if rep {
+			r[CX] = count
+		}
+		if (op == 0xA6 || op == 0xAE) && (r[FL] & ZF) != 0 != ((*o).prefix == 0xF3) {
+			return
+		}
+	}
+	if count != 0 {
+		r[IP] = (*o).pc
+	}
+}
+
+fun BitOperation(o: *Op) {
+	let sub = (*o).sub
+	let a = (*o).a
+	let b = (*o).b
+	let w = (*o).w
+	let x = ReadOp(o, a, w)
+	if r[FAULT] != 0 {
+		return
+	}
+	if sub == 0xC8 {
+		var n = w
+		var z = 0
+		for n > 0 {
+			n -= 1
+			z = (z << 8) | ((x >> ((w - n - 1) * 8)) & 255)
+		}
+		StoreReg(a, w, z)
+	} else if sub == 0xB0 || sub == 0xB1 {
+		let acc = r[AX] & Mask(w)
+		_ = Arithmetic(CMP, w, acc, x)
+		if acc == x {
+			WriteOp(o, a, w, ReadOp(o, b, w))
+		} else {
+			StoreReg(AX, w, x)
+		}
+	} else if sub == 0xC0 || sub == 0xC1 {
+		WriteOp(o, a, w, Arithmetic(ADD, w, x, ReadOp(o, b, w)))
+		WriteOp(o, b, w, x)
+	} else if sub == 0xA3 || sub == 0xAB || sub == 0xBA {
+		let pos = if sub == 0xBA { (*o).imm } else { r[b] }
+		let bit = 1 << (pos & w * 8 - 1)
+		r[FL] = (r[FL] & ~CF) | Flag((x & bit) != 0, CF)
+		if sub == 0xAB || (sub == 0xBA && b == 5) {
+			WriteOp(o, a, w, x | bit)
+		}
+		if sub == 0xBA && b == 6 {
+			WriteOp(o, a, w, x & ~bit)
+		}
+		if sub == 0xBA && b == 7 {
+			WriteOp(o, a, w, x ^ bit)
+		}
+	} else if sub == 0xBC || sub == 0xBD || sub == 0xB8 {
+		let bits = w * 8
+		var n = 0
+		if sub == 0xB8 {
+			var y = x
+			for y != 0 {
+				n += 1
+				y = y & y - 1
+			}
+			r[FL] = (r[FL] & ~ARITH) | Flag(x == 0, ZF)
+		} else {
+			for n < bits {
+				let idx = if sub == 0xBD { bits - n - 1 } else { n }
+				if ((x >> idx) & 1) != 0 {
+					break
+				}
+				n += 1
+			}
+			if (*o).prefix == 0xF3 {
+				r[FL] = (r[FL] & ~ARITH) | Flag(x == 0, CF) | Flag(n == 0, ZF)
+			} else {
+				r[FL] = (r[FL] & ~ZF) | Flag(x == 0, ZF)
+				if x == 0 {
+					return
+				}
+				if sub == 0xBD {
+					n = bits - n - 1
+				}
+			}
+		}
+		WriteOp(o, b, w, n)
+	} else {
+		let n = (if (sub & 1) == 1 { r[CX] } else { (*o).imm }) & (if w == 8 { 63 } else { 31 })
+		if n == 0 {
+			return
+		}
+		let left = (sub & 8) == 0
+		let y = ReadOp(o, b, w) as U64
+		var z = Shift(if left { 4 } else { 5 }, w, x, n)
+		z = (z |
+			(if left {
+			(y >> ((8 * w - n) as U64)) as I64
+		} else {
+			(y as I64) << (8 * w - n)
+		})) & Mask(w)
+		r[FL] = (r[FL] & ~(SF | PF | ZF)) | Szp(z, w)
+		WriteOp(o, a, w, z)
+	}
+}

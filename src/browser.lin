@@ -1,0 +1,211 @@
+@file:When(BuildTarget.ParamBool("browser") && BuildTarget.ARCH == .Wasm32)
+@file:Unsafe
+
+// The worker supplies browser APIs and byte transport only. Scheduling,
+// guest time, adaptive rendering and all CPU/device decisions live here.
+@Extern("micros")
+fun Micros() -> I64
+
+@Extern("link")
+fun LinkWasm(addr: I32, len: I32, dispatcher: I32) -> I32
+
+@Extern("tick")
+fun Dispatch() -> I32
+
+@Extern("render")
+fun Render(addr: I32, x: I32, y: I32, w: I32, h: I32)
+
+@Extern("write")
+fun WriteConsole(addr: I32, n: I32)
+
+@Extern("sample")
+fun Sample(rate: I32, share: I32, traces: I32, frames: I32, jit: I32)
+
+@Extern("save")
+fun SaveChanges()
+
+unsafe var accelerated: Bool = false
+unsafe var serialSent: I64 = 0
+unsafe var hostTime: I64 = 0
+unsafe var targetUs: I64 = 0
+unsafe var drawnAt: I64 = 0
+unsafe var changedAt: I64 = 0
+unsafe var monitorAt: I64 = 0
+unsafe var monitorCount: I64 = 0
+unsafe var monitorFast: I64 = 0
+unsafe var frameCount: I64 = 0
+unsafe var observedWrites: I64 = 0
+unsafe var syncAt: I64 = 0
+
+@Export("connect")
+pub fun Connect(bytes: I64, enable: I32) -> I64 {
+	if Arena(bytes) == 0 || Init(512, 128 * MB) == 0 {
+		return 0
+	}
+	if enable != 0i32 {
+		let n = Dispatcher()
+		if n > 0 {
+			accelerated = LinkWasm(output as I64 as I32, n as I32, 1i32) != 0i32
+		}
+	}
+	r as I64
+}
+
+fun CpuSlice(budget: I64) {
+	if !accelerated {
+		_ = Run(budget)
+		return
+	}
+	_ = Prepare(budget)
+	for Dispatch() < 0i32 {
+		let len = Compile()
+		if len == 0 {
+			continue
+		}
+		if len < 0 || LinkWasm(output as I64 as I32, len as I32, 0i32) == 0i32 {
+			accelerated = false
+			return
+		}
+		Install()
+	}
+}
+
+fun ConsoleUpdate() {
+	let total = r[SERIAL_N]
+	if total - serialSent > SERIAL_CAP {
+		serialSent = total - SERIAL_CAP
+	}
+	for serialSent < total {
+		let at = serialSent & SERIAL_CAP - 1
+		var n = total - serialSent
+		if n > SERIAL_CAP - at {
+			n = SERIAL_CAP - at
+		}
+		WriteConsole((serial + at) as I64 as I32, n as I32)
+		serialSent += n
+	}
+}
+
+fun PushFrame(now: I64, force: Bool) {
+	if displayBottom == 0 {
+		return
+	}
+	// Coalesce successive row stores into a complete presentation.
+	if !force && (now - drawnAt < 11500 || (now - changedAt < 2500 && now - drawnAt < 50000)) {
+		return
+	}
+	let pixels = ConvertRect()
+	if pixels == 0 {
+		Fail(14, FB_BYTES)
+		return
+	}
+	Render(
+		pixels as I32,
+		displayLeft as I32,
+		displayTop as I32,
+		(displayRight - displayLeft) as I32,
+		(displayBottom - displayTop) as I32,
+	)
+	ClearDamage()
+	drawnAt = now
+	frameCount += 1
+}
+
+fun SendStats(now: I64) {
+	let elapsed = now - monitorAt
+	if elapsed < 500000 {
+		return
+	}
+	let n = r[COUNT] - monitorCount
+	let rapid = r[TRANSLATED] + r[BULK]
+	let share = if n > 0 {
+		(rapid - monitorFast) * 100 / n
+	} else {
+		0
+	}
+	Sample(
+		(n * 10 / elapsed) as I32,
+		share as I32,
+		r[JIT_ENTRIES] as I32,
+		(frameCount * 1000000 / elapsed) as I32,
+		Flag(accelerated, 1) as I32,
+	)
+	monitorAt = now
+	monitorCount = r[COUNT]
+	monitorFast = rapid
+	frameCount = 0
+}
+
+@Export("suspend")
+pub fun Suspend() {
+	hostTime = 0
+	PushFrame(Micros(), true)
+	ConsoleUpdate()
+}
+
+@Export("refresh")
+pub fun Refresh() {
+	Damage(FB, FB_BYTES)
+	PushFrame(Micros(), true)
+}
+
+// A pump is bounded even for a CPU-bound guest. Idle loops catch up on
+// timer IRQs, yield to the browser, and can be woken immediately by input.
+@Export("pump")
+pub fun Pump() -> I32 {
+	let start = Micros()
+	if hostTime == 0 {
+		hostTime = start
+		monitorAt = start
+	}
+	var now = start
+	var last = r[FRAME]
+	for r[STOP] == 0 && r[MISSING] == 0 {
+		var elapsed = now - hostTime
+		if elapsed > 50000 {
+			elapsed = 50000
+		}
+		if elapsed > 0 {
+			targetUs += elapsed
+		}
+		hostTime = now
+		var next = targetUs * 1000
+		if next - r[TICKS] > 1000000 {
+			next = r[TICKS] + 1000000
+		}
+		Time(next)
+		CpuSlice(if accelerated { 160000 } else { 16000 })
+		now = Micros()
+		if last != r[FRAME] {
+			last = r[FRAME]
+			changedAt = now
+		}
+		if now - start >= 6000 || (r[HALT] != 0 && next >= targetUs * 1000) {
+			break
+		}
+	}
+	ConsoleUpdate()
+	PushFrame(now, r[STOP] != 0 || (r[HALT] != 0 && now - drawnAt >= 10000))
+	SendStats(now)
+	if observedWrites != r[DISK_SEQ] {
+		observedWrites = r[DISK_SEQ]
+		syncAt = now + 100000
+	}
+	if syncAt > 0 && (now >= syncAt || r[HALT] != 0 || r[STOP] != 0) {
+		syncAt = 0
+		SaveChanges()
+	}
+	if r[STOP] != 0 {
+		return -1i32
+	}
+	if r[MISSING] != 0 {
+		return -(r[MISSING] + 1) as I32
+	}
+	if queued {
+		return -5i32
+	}
+	if r[HALT] != 0 {
+		return 6i32
+	}
+	0i32
+}

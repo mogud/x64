@@ -1,0 +1,91 @@
+@file:Unsafe
+
+import core.simd
+
+// Damage includes the final byte of an unaligned store. Pointer motion
+// normally touches just a few rows. There is no full-screen RGBA copy
+// when the guest is idle.
+unsafe var displayTop: I64 = FB_HEIGHT
+unsafe var displayBottom: I64 = 0
+unsafe var displayLeft: I64 = FB_WIDTH
+unsafe var displayRight: I64 = 0
+unsafe var rgba: *U32 = 0 as *U32
+
+fun Damage(addr: I64, bytes: I64) {
+	var lo = addr - FB
+	var hi = lo + bytes
+	if hi <= 0 || lo >= FB_BYTES || bytes <= 0 {
+		return
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > FB_BYTES {
+		hi = FB_BYTES
+	}
+	let a = lo / 4
+	let b = (hi - 1) / 4
+	let y0 = a / FB_WIDTH
+	let y1 = b / FB_WIDTH
+	if y0 < displayTop {
+		displayTop = y0
+	}
+	if y1 >= displayBottom {
+		displayBottom = y1 + 1
+	}
+	if y0 != y1 {
+		displayLeft = 0
+		displayRight = FB_WIDTH
+		return
+	}
+	let x0 = a % FB_WIDTH
+	let x1 = b % FB_WIDTH
+	if x0 < displayLeft {
+		displayLeft = x0
+	}
+	if x1 >= displayRight {
+		displayRight = x1 + 1
+	}
+}
+
+fun ConvertRect() -> I64 {
+	if displayTop >= displayBottom || displayLeft >= displayRight {
+		return 0
+	}
+	if rgba as I64 == 0 {
+		rgba = Reserve(FB_BYTES) as *U32
+	}
+	if rgba as I64 == 0 {
+		return 0
+	}
+	let src = (ram + FB) as *U32
+	let order = simd.U8x16.New(2u8, 1u8, 0u8, 3u8, 6u8, 5u8, 4u8, 7u8, 10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8)
+	let alpha = simd.U8x16.New(0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8)
+	var y = displayTop
+	var index = 0
+	for y < displayBottom {
+		var at = y * FB_WIDTH + displayLeft
+		let end = y * FB_WIDTH + displayRight
+		for at + 4 <= end {
+			let pixels = simd.U8x16.Load((src + at) as *U8)
+			(pixels.Shuffle(order) | alpha).Store((rgba + index) as *U8)
+			index += 4
+			at += 4
+		}
+		for at < end {
+			let v = src[at]
+			rgba[index] = 0xFF000000u32 | ((v & 255u32) << 16u32) | (v & 0xFF00u32) | ((v >> 16u32) & 255u32)
+			index += 1
+			at += 1
+		}
+		y += 1
+	}
+	rgba as I64
+}
+
+fun ClearDamage() {
+	displayTop = FB_HEIGHT
+	displayBottom = 0
+	displayLeft = FB_WIDTH
+	displayRight = 0
+}

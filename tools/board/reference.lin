@@ -1,0 +1,45 @@
+@file:When(BuildTarget.ParamBool("verify"))
+@file:Unsafe
+
+// In tests, keep a live board outside the request buffer. Compare its
+// state after each run with a brand-new instance of the shipping service.
+import core.mem
+
+unsafe var reference: ?^Board = .None
+
+@Export("reference")
+pub fun Reference(addr: I64, len: I64, budget: I64, key: I64) -> I64 {
+	let data = addr as *U8
+	if len > 0 {
+		let bytes = List[U8].WithCapacity(len)
+		bytes.SetLen(len)
+		fixed (bytes) {
+			mem.Copy(bytes.AsPtr(), data, len)
+		}
+		let b = New()
+		if !Boot(b, String.FromBytes(bytes.AsSlice())) {
+			return -1
+		}
+		reference = .Some(b)
+	}
+	let b = match reference {
+		.Some(v) => v
+		.None => return -2
+	}
+	if budget == 0 {
+		b.serial.Clear()
+		if key > 0 {
+			Send(b, key as U8)
+		}
+		if b.status == SLEEP {
+			_ = SkipIdle(b)
+		}
+	}
+	let done = if budget > 0 { Run(b, budget) } else { 0 }
+	let old = b.ram
+	mem.Copy(data, old, RAM_BYTES + 32 * 8)
+	b.ram = data
+	PackState(b, done)
+	b.ram = old
+	done
+}

@@ -1,0 +1,538 @@
+@file:Unsafe
+
+// Trace locals 0..15 mirror x86 register numbers. Check all memory
+// operands before modifying registers or flags. A side exit only needs to
+// supply the next PC and number of finished instructions.
+const W_PC = 16
+const W_COUNT = 17
+const W_LIMIT = 18
+const W_TMP = 19
+const W_PTR = 20
+unsafe var changed: I64 = 0
+
+fun Supported(o: *Op) -> Bool {
+	let k = (*o).kind
+	let a = (*o).a
+	let b = (*o).b
+	if (a >= AH && a < AH + 4) || (b >= AH && b < AH + 4) {
+		return false
+	}
+	if k == MOV || k == LEA || k == LOAD_Z || k == LOAD_S || k == NOP {
+		return true
+	}
+	if k == SIGN {
+		return true
+	}
+	if k == VECTOR {
+		return SseWidth(o) != 0
+	}
+	if k == WIDE {
+		return (*o).w >= 4
+	}
+	if k == PUSH || k == CALL {
+		return a < 16 || a == IMM
+	}
+	if k == POP {
+		return a < 16 && a != SP
+	}
+	if k >= ADD && k <= MUL {
+		return true
+	}
+	if k == RET || k == JUMP || k == CMOV || k == SET {
+		return true
+	}
+	if k == BRANCH {
+		return (*o).sub < 16
+	}
+	false
+}
+
+fun CpuLoad(id: I64) {
+	Const32(r as I64)
+	Emit(0x29)
+	Emit(3)
+	UnsignedLeb(id * 8)
+}
+
+fun CpuStore(id: I64) {
+	Emit(0x37)
+	Emit(3)
+	UnsignedLeb(id * 8)
+}
+
+fun Truncate(w: I64) {
+	if w < 8 {
+		Const64(Mask(w))
+		Emit(0x83)
+	}
+}
+
+fun ExtendSign(w: I64) {
+	if w == 1 {
+		Emit(0xC2)
+	}
+	if w == 2 {
+		Emit(0xC3)
+	}
+	if w == 4 {
+		Emit(0xC4)
+	}
+}
+
+fun Source(o: *Op, id: I64, w: I64) {
+	if id == IMM {
+		Const64((*o).imm & Mask(w))
+	} else if id == MEM {
+		GetLocal(W_PTR)
+		if w == 8 {
+			Emit(0x29)
+		} else if w == 4 {
+			Emit(0x35)
+		} else if w == 2 {
+			Emit(0x33)
+		} else {
+			Emit(0x31)
+		}
+		Emit(0)
+		Emit(0)
+	} else {
+		GetLocal(id)
+		Truncate(w)
+	}
+}
+
+fun Assign(id: I64) {
+	changed = changed | (1 << id)
+	SetLocal(id)
+}
+
+fun Destination(id: I64, w: I64) {
+	if id == MEM {
+		SetLocal(W_TMP)
+		GetLocal(W_PTR)
+		GetLocal(W_TMP)
+		if w == 8 {
+			Emit(0x37)
+		} else if w == 4 {
+			Emit(0x3E)
+		} else if w == 2 {
+			Emit(0x3D)
+		} else {
+			Emit(0x3C)
+		}
+		Emit(0)
+		Emit(0)
+		return
+	}
+	Truncate(w)
+	if w < 4 {
+		GetLocal(id)
+		Const64(~Mask(w))
+		Emit(0x83)
+		Emit(0x84)
+	}
+	Assign(id)
+}
+
+fun Effective(o: *Op) {
+	var found = false
+	if (*o).base != ZERO {
+		GetLocal((*o).base)
+		found = true
+	}
+	if (*o).index != ZERO {
+		GetLocal((*o).index)
+		if (*o).scale != 0 {
+			Const64((*o).scale)
+			Emit(0x86)
+		}
+		if found {
+			Emit(0x7C)
+		}
+		found = true
+	}
+	if (*o).seg != ZERO {
+		CpuLoad((*o).seg)
+		if found {
+			Emit(0x7C)
+		}
+		found = true
+	}
+	if !found {
+		Const64((*o).disp)
+	} else if (*o).disp != 0 {
+		Const64((*o).disp)
+		Emit(0x7C)
+	}
+}
+
+fun AdvanceCount(n: I64) {
+	if n != 0 {
+		GetLocal(W_COUNT)
+		Const64(n)
+		Emit(0x7C)
+		SetLocal(W_COUNT)
+	}
+}
+
+// Enclosing structure is if -> loop -> block (the shared epilogue).
+fun SideExit(pc: I64, n: I64) {
+	Emit(0x04)
+	Emit(VOID)
+	FlushFlags()
+	Const64(pc)
+	SetLocal(W_PC)
+	AdvanceCount(n)
+	Emit(0x0C)
+	Emit(2)
+	Emit(0x0B)
+}
+
+fun Guard(o: *Op, n: I64) {
+	let k = (*o).kind
+	var mode = (*o).w
+	if k == PUSH || k == CALL {
+		GetLocal(SP)
+		Const64(8)
+		Emit(0x7D)
+		mode = 40
+	} else if k == POP || k == RET {
+		GetLocal(SP)
+		mode = 8
+	} else if ((*o).a == MEM || (*o).b == MEM) && k != LEA {
+		Effective(o)
+		if k == LOAD_S || k == LOAD_Z {
+			mode = (*o).sub
+		}
+		if k == SET {
+			mode = 1
+		}
+		if k == JUMP {
+			mode = 8
+		}
+		if k == VECTOR {
+			mode = SseWidth(o) + Flag(SseStore(o), 32)
+		} else if (*o).a == MEM && k != CMP && k != TEST && k != JUMP && k != WIDE {
+			mode += 32
+		}
+	} else {
+		return
+	}
+	Const64(mode)
+	Invoke(FN_FAST_ADDR)
+	TeeLocal(W_PTR)
+	Emit(0x45)
+	SideExit((*o).pc, n)
+}
+
+fun EmitControl(o: *Op, n: I64, follow: I64) -> I64 {
+	let k = (*o).kind
+	let a = (*o).a
+	let next = (*o).next
+	if k == BRANCH {
+		let taken = if follow == 0 {
+			(*o).taken * 2 >= (*o).hits
+		} else {
+			follow == (*o).imm
+		}
+		EmitCondition((*o).sub ^ Flag(taken, 1))
+		SideExit(if taken { next } else { (*o).imm }, n + 1)
+		return if taken { (*o).imm } else { next }
+	}
+	if k == JUMP || k == CALL {
+		if a != IMM {
+			Source(o, a, 8)
+			SetLocal(W_PC)
+		}
+		if k == CALL {
+			Const64(next)
+			Destination(MEM, 8)
+			GetLocal(SP)
+			Const64(8)
+			Emit(0x7D)
+			Assign(SP)
+		}
+		if a == IMM {
+			return (*o).imm
+		}
+		return -1
+	}
+	if k == RET {
+		Source(o, MEM, 8)
+		SetLocal(W_PC)
+		GetLocal(SP)
+		Const64(8 + (*o).imm)
+		Emit(0x7C)
+		Assign(SP)
+		return -1
+	}
+	next
+}
+
+// A sign/zero-extended dividend is the common case for compiled Lin.
+// Nontrivial high words, zero and signed overflow must be handled by
+// Divide(), including the guest exception, before invoking Wasm div.
+fun EmitDivision(o: *Op, n: I64) {
+	let w = (*o).w
+	let signed = (*o).sub == 7
+	Source(o, (*o).a, w)
+	if signed {
+		ExtendSign(w)
+	}
+	TeeLocal(W_TMP)
+	Emit(0x50)
+	Source(o, DX, w)
+	if signed {
+		ExtendSign(w)
+		Source(o, AX, w)
+		ExtendSign(w)
+		Const64(63)
+		Emit(0x87)
+	} else {
+		Const64(0)
+	}
+	Emit(0x52)
+	Emit(0x72)
+	if signed {
+		GetLocal(W_TMP)
+		Const64(-1)
+		Emit(0x51)
+		Source(o, AX, w)
+		Const64(1 << (8 * w - 1))
+		Emit(0x51)
+		Emit(0x71)
+		Emit(0x72)
+	}
+	Emit(0x04)
+	Emit(VOID)
+	Const32(r as I64)
+	Const64(1)
+	CpuStore(RETRY)
+	FlushFlags()
+	Const64((*o).pc)
+	SetLocal(W_PC)
+	AdvanceCount(n)
+	Emit(0x0C)
+	Emit(2)
+	Emit(0x0B)
+	Source(o, AX, w)
+	if signed {
+		ExtendSign(w)
+	}
+	GetLocal(W_TMP)
+	Emit(if signed { 0x7F } else { 0x80 })
+	// Remainder = dividend - quotient * divisor. W_TMP keeps the
+	// divisor live even when the original operand aliases AX or DX.
+	SetLocal(W_PC)
+	Source(o, AX, w)
+	GetLocal(W_PC)
+	GetLocal(W_TMP)
+	Emit(0x7E)
+	Emit(0x7D)
+	Destination(DX, w)
+	GetLocal(W_PC)
+	Destination(AX, w)
+}
+
+fun EmitOp(o: *Op, n: I64, follow: I64) -> I64 {
+	let k = (*o).kind
+	let a = (*o).a
+	let b = (*o).b
+	let w = (*o).w
+	let sub = (*o).sub
+	Guard(o, n)
+	if k == MOV {
+		Source(o, b, w)
+		Destination(a, w)
+	} else if k == LEA {
+		Effective(o)
+		Destination(a, w)
+	} else if k == LOAD_S || k == LOAD_Z {
+		Source(o, b, sub)
+		if k == LOAD_S {
+			ExtendSign(sub)
+		}
+		Destination(a, w)
+	} else if k >= ADD && k <= NEG {
+		EmitArithmetic(o)
+	} else if k == NOT {
+		Source(o, a, w)
+		Const64(-1)
+		Emit(0x85)
+		Destination(a, w)
+	} else if k == SHIFT {
+		EmitShift(o)
+	} else if k == MUL {
+		EmitMultiply(o)
+	} else if k == VECTOR {
+		EmitVector(o)
+	} else if k == SIGN {
+		GetLocal(AX)
+		if sub == 0x99 {
+			ExtendSign(w)
+			Const64(63)
+			Emit(0x87)
+			Destination(DX, w)
+		} else {
+			ExtendSign(w / 2)
+			Destination(AX, w)
+		}
+	} else if k == WIDE && sub < 6 {
+		NeedFlags()
+		Source(o, AX, w)
+		Source(o, a, w)
+		Const64(w)
+		Const64(sub & 1)
+		Invoke(FN_WIDE)
+		Assign(AX)
+		CpuLoad(DX)
+		Assign(DX)
+	} else if k == WIDE {
+		EmitDivision(o, n)
+	} else if k == PUSH {
+		Source(o, a, 8)
+		Destination(MEM, 8)
+		GetLocal(SP)
+		Const64(8)
+		Emit(0x7D)
+		Assign(SP)
+	} else if k == POP {
+		Source(o, MEM, 8)
+		Assign(a)
+		GetLocal(SP)
+		Const64(8)
+		Emit(0x7C)
+		Assign(SP)
+	} else if k == CMOV {
+		EmitCondition(sub)
+		Emit(0x04)
+		Emit(VOID)
+		Source(o, b, w)
+		Destination(a, w)
+		Emit(0x0B)
+	} else if k == SET {
+		EmitCondition(sub)
+		Emit(0xAD)
+		Destination(a, 1)
+	} else if k >= JUMP && k <= BRANCH {
+		return EmitControl(o, n, follow)
+	}
+	(*o).next
+}
+
+fun Registers(n: I64) -> I64 {
+	var used = 0
+	var i = 0
+	for i < n {
+		let o = lines[i]
+		if (*o).a < 16 {
+			used = used | (1 << (*o).a)
+		}
+		if (*o).b < 16 {
+			used = used | (1 << (*o).b)
+		}
+		if (*o).base < 16 {
+			used = used | (1 << (*o).base)
+		}
+		if (*o).index < 16 {
+			used = used | (1 << (*o).index)
+		}
+		let k = (*o).kind
+		if k == SIGN || k == WIDE {
+			used = used | (1 << AX) | (1 << DX)
+		}
+		if k == PUSH || k == POP || k == CALL || k == RET {
+			used = used | (1 << SP)
+		}
+		i += 1
+	}
+	used
+}
+
+fun EmitTrace(n: I64) {
+	let mark = BeginLength()
+	changed = 0
+	lazyKind = 0
+	lazyProduct = 0
+	Emit(3)
+	Emit(20)
+	Emit(I64_TYPE)
+	Emit(1)
+	Emit(I32_TYPE)
+	Emit(4)
+	Emit(I64_TYPE)
+	let used = Registers(n)
+	var i = 0
+	for i < 16 {
+		if (used & (1 << i)) != 0 {
+			CpuLoad(i)
+			SetLocal(i)
+		}
+		i += 1
+	}
+	CpuLoad(COUNT)
+	SetLocal(W_COUNT)
+	CpuLoad(FUEL)
+	SetLocal(W_LIMIT)
+	Emit(0x02)
+	Emit(VOID)
+	Emit(0x03)
+	Emit(VOID)
+	i = 0
+	let first = (*lines[0]).pc
+	var pc = first
+	for i < n {
+		let follow = if i + 1 < n { (*lines[i + 1]).pc } else { 0 }
+		pc = EmitOp(lines[i], i, follow)
+		i += 1
+	}
+	AdvanceCount(n)
+	let head = lines[0]
+	let deferFlags = pc == first && ((*head).kind == CMP || (*head).kind == TEST) && (*head).a != MEM &&
+		(*head).b != MEM
+	if !deferFlags {
+		FlushFlags()
+	}
+	if pc == first {
+		GetLocal(W_COUNT)
+		Const64(n)
+		Emit(0x7C)
+		GetLocal(W_LIMIT)
+		Emit(0x57)
+		Emit(0x0D)
+		Emit(0)
+	}
+	if deferFlags {
+		FlushFlags()
+	}
+	if pc != -1 {
+		Const64(pc)
+		SetLocal(W_PC)
+	}
+	Emit(0x0B)
+	Emit(0x0B)
+	i = 0
+	for i < 16 {
+		if (changed & (1 << i)) != 0 {
+			Const32(r as I64)
+			GetLocal(i)
+			CpuStore(i)
+		}
+		i += 1
+	}
+	Const32(r as I64)
+	GetLocal(W_PC)
+	CpuStore(IP)
+	Const32(r as I64)
+	CpuLoad(TRANSLATED)
+	GetLocal(W_COUNT)
+	CpuLoad(COUNT)
+	Emit(0x7D)
+	Emit(0x7C)
+	CpuStore(TRANSLATED)
+	Const32(r as I64)
+	GetLocal(W_COUNT)
+	CpuStore(COUNT)
+	Emit(0x0B)
+	EndLength(mark)
+}

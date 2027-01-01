@@ -1,0 +1,61 @@
+@file:When(BuildTarget.OS == .Custom)
+@file:Unsafe
+
+// A failed or unavailable service leaves the original running machine
+// intact. The host handles a bounded RV32 slice, never the LinOS window.
+fun BoardCall(addr: I64, size: I64) -> I64 {
+	var result = 0
+	asm(addr, size, out result, "rax", "rbx", "rcx", "rdx") {
+        mov rcx, ${addr}
+        mov rdx, ${size}
+        mov eax, 0x40004C52
+        cpuid
+        mov ${result}, rax
+    }
+	result
+}
+
+@Extern("lin_pal_sleep_ns")
+unsafe fun BoardSleep(ns: I64)
+
+unsafe var announced: Bool = false
+
+pub fun Run(b: ^Board, budget: I64) -> I64 {
+	if budget < 32768 || budget > JOB_LIMIT || b.ram as I64 == 0 || b.serial.Len() != 0 ||
+			(b.status != RUN && b.status != SLEEP) || BoardCall(0, 0) != 0x40004C52 {
+		return LocalRun(b, budget)
+	}
+	PackState(b, budget)
+	let addr = b.ram as I64
+	var accepted = BoardCall(addr, JOB_SIZE)
+	for accepted == -2 {
+		BoardSleep(5000000)
+		accepted = BoardCall(addr, JOB_SIZE)
+	}
+	if accepted != 1 {
+		return LocalRun(b, budget)
+	}
+	var result = 0
+	for result == 0 {
+		BoardSleep(2000000)
+		result = BoardCall(1, 0)
+	}
+	if result != (JOB_SIZE << 2) {
+		if result > 0 {
+			_ = BoardCall(0, -1)
+		}
+		return LocalRun(b, budget)
+	}
+	if BoardCall(addr, -JOB_SIZE) != 1 {
+		return LocalRun(b, budget)
+	}
+	if !UnpackState(b) {
+		Fail(b, "invalid RV32 service response")
+		return 0
+	}
+	if !announced {
+		Println("X64_RV32_READY")
+		announced = true
+	}
+	ControlBlock(b)[1]
+}

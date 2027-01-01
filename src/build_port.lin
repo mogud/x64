@@ -1,0 +1,176 @@
+@file:Unsafe
+
+// Optional, single-request services for Studio, Browser and RV32.
+// A private CPUID leaf keeps the transport usable from ring 3. Addresses
+// are translated as guest user addresses, never as host offsets.
+const BUILD_LEAF = 0x40004C49
+const PNG_LEAF = 0x40004C50
+const BOARD_LEAF = 0x40004C52
+const BOARD_BYTES = 8 * MB + 32 * 8 + PAGE + 65536
+const PIXEL_LIMIT = 8 * MB
+const SOURCE_LIMIT = 131072
+const ARCHIVE_LIMIT = 2 * MB
+unsafe var mailbox: *U8 = 0 as *U8
+unsafe var requestBytes: I64 = 0
+unsafe var response: I64 = 0
+unsafe var service: I64 = 0
+unsafe var readyAt: I64 = 0
+unsafe var owner: I64 = 0
+unsafe var queued: Bool = false
+unsafe var boardEnabled: Bool = false
+
+@Export("board")
+pub fun EnableBoard() {
+	boardEnabled = true
+}
+
+@Export("assist")
+pub fun Assist() -> I64 {
+	if r as I64 == 0 {
+		return 0
+	}
+	if mailbox as I64 == 0 {
+		mailbox = Reserve(BOARD_BYTES)
+	}
+	mailbox as I64
+}
+
+fun CopyUser(va: I64, size: I64, toUser: Bool) -> Bool {
+	if size < 1 || size > BOARD_BYTES || va < PAGE || va > (1 << 47) - size {
+		return false
+	}
+	let access = if toUser { CAN_WRITE } else { 0 }
+	var pos = 0
+	// Check the complete destination before a single guest-visible store.
+	if toUser {
+		for pos < size {
+			if Probe(va + pos, access) < 0 {
+				return false
+			}
+			pos += PAGE - (va + pos & 4095)
+		}
+	}
+	pos = 0
+	for pos < size {
+		let phys = Probe(va + pos, access)
+		if phys < 0 {
+			return false
+		}
+		var n = PAGE - (phys & 4095)
+		if n > size - pos {
+			n = size - pos
+		}
+		if toUser {
+			CopyBytes(ram + phys, mailbox + pos, n)
+			WrittenRange(phys, n)
+		} else {
+			CopyBytes(mailbox + pos, ram + phys, n)
+		}
+		pos += n
+	}
+	true
+}
+
+// A positive length submits, zero polls, and a negative length collects.
+// Ownership is scoped to the caller's address space. The reply is an
+// archive, diagnostics, RGBA or a board snapshot. No host path is accepted.
+fun ServicePort(leaf: I64, addr: I64, len: I64) -> I64 {
+	if mailbox as I64 == 0 || r[CR3] == 0 || (r[CS] & 3) != 3 {
+		return 0
+	}
+	if leaf == BOARD_LEAF && !boardEnabled {
+		return 0
+	}
+	if len == 0 && addr == 0 {
+		return leaf
+	}
+	let kind = if leaf == BOARD_LEAF {
+		2
+	} else {
+		if leaf == PNG_LEAF { 1 } else { 0 }
+	}
+	if len > 0 {
+		if kind == 2 {
+			if len != BOARD_BYTES {
+				return 0
+			}
+		} else if len > ARCHIVE_LIMIT || (kind == 0 && len > SOURCE_LIMIT) {
+			return 0
+		}
+		// An app can be closed with its request in flight. An unclaimed
+		// reply expires, but a new request cannot clobber a running job.
+		if requestBytes != 0 && (response == 0 || r[TICKS] - readyAt < 5000000000) {
+			return -2
+		}
+		// Drop stale ownership before copying a possibly invalid new buffer.
+		requestBytes = 0
+		owner = 0
+		response = 0
+		if !CopyUser(addr, len, false) {
+			return 0
+		}
+		service = kind
+		owner = r[CR3]
+		requestBytes = len
+		queued = true
+		return 1
+	}
+	if kind != service || r[CR3] != owner || requestBytes == 0 {
+		return -1
+	}
+	if len == 0 {
+		return response
+	}
+	if addr == 0 && len == -1 && response != 0 {
+		requestBytes = 0
+		owner = 0
+		response = 0
+		return 1
+	}
+	if response == 0 || len != -(response >> 2) {
+		return -1
+	}
+	let ok = CopyUser(addr, -len, true)
+	requestBytes = 0
+	owner = 0
+	response = 0
+	if ok { 1 } else { -1 }
+}
+
+@Export("service")
+pub fun RequestedService() -> I64 {
+	service
+}
+
+@Export("request")
+pub fun Request() -> I64 {
+	if !queued {
+		return 0
+	}
+	queued = false
+	requestBytes
+}
+
+@Export("reply")
+pub fun Reply(code: I64, bytes: I64) -> I64 {
+	if queued || requestBytes == 0 || response != 0 {
+		return -1
+	}
+	readyAt = r[TICKS]
+	let cap = if service == 2 {
+		BOARD_BYTES
+	} else {
+		if service == 1 {
+			PIXEL_LIMIT
+		} else {
+			ARCHIVE_LIMIT
+		}
+	}
+	if bytes <= 0 || bytes > cap || code < 0 || code > 2 {
+		mailbox[0] = 0u8
+		response = 6
+		return -2
+	}
+	response = (bytes << 2) | code
+	0
+}

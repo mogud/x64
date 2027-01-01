@@ -1,0 +1,5 @@
+* text=auto
+*.lin text eol=lf
+*.sh text eol=lf
+*.wasm binary
+*.img binary

@@ -1,0 +1,215 @@
+@file:Unsafe
+
+// Legacy SSE encodes the register destination in ModR/M.reg. Keep XMM
+// lanes as integers so move/compare operations preserve every payload bit.
+fun DoubleOf(v: I64) -> F64 {
+	var n = v
+	*(&n as *F64)
+}
+
+fun DoubleBits(v: F64) -> I64 {
+	var n = v
+	*(&n as *I64)
+}
+
+fun FloatOf(v: I64) -> F32 {
+	var n = v as U32
+	*(&n as *F32)
+}
+
+fun FloatBits(v: F32) -> I64 {
+	var n = v
+	*(&n as *U32) as I64
+}
+
+fun FloatToInt(v: F64, w: I64) -> I64 {
+	let limit = if w == 8 {
+		9223372036854775808.0
+	} else {
+		2147483648.0
+	}
+	if v != v || v < -limit || v >= limit {
+		1 << (w * 8 - 1)
+	} else {
+		v as I64
+	}
+}
+
+fun Fcmp(a: F64, b: F64) {
+	var f = 0
+	if a != a || b != b {
+		f = CF | PF | ZF
+	} else if a < b {
+		f = CF
+	} else if a == b {
+		f = ZF
+	}
+	r[FL] = (r[FL] & ~ARITH) | f
+}
+
+fun Pcmp(a: I64, b: I64, op: I64) -> I64 {
+	var i = 0
+	var v = 0
+	for i < 64 {
+		let x = (a >> i) & 255
+		let y = (b >> i) & 255
+		let byte = if op == 0x74 {
+			Flag(x == y, 255)
+		} else {
+			if x < y { x } else { y }
+		}
+		v = v | (byte << i)
+		i += 8
+	}
+	v
+}
+
+fun Vector(o: *Op) {
+	let op = (*o).sub
+	let a = (*o).a
+	let b = (*o).b
+	let d = XMM + b * 2
+	let s = XMM + a * 2
+	let w = if ((*o).rex & 8) != 0 { 8 } else { 4 }
+	let p = (*o).prefix
+	let ptr = Address(o)
+	let mem = a == MEM
+	if op == 0x6E || op == 0x2A {
+		let v = ReadOp(o, a, w)
+		if r[FAULT] != 0 {
+			return
+		}
+		if op == 0x6E {
+			r[d] = v
+			r[d + 1] = 0
+		} else if p == 0xF3 {
+			r[d] = (r[d] & ~MASK32) | FloatBits(Signed(v, w) as F32)
+		} else {
+			r[d] = DoubleBits(Signed(v, w) as F64)
+		}
+		return
+	}
+	if op == 0x7E && p != 0xF3 {
+		WriteOp(o, a, w, r[d])
+		return
+	}
+	if op == 0xD7 && !mem {
+		var i = 0
+		var mask = 0
+		for i < 16 {
+			mask = mask | (((r[s + (i >> 3)] >> ((i & 7) * 8 + 7)) & 1) << i)
+			i += 1
+		}
+		r[b] = mask
+		return
+	}
+	let scalar = op == 0x10 || op == 0x11 || op == 0x2C || op == 0x2D || op == 0x2E || op == 0x2F ||
+		(op >= 0x51 && op <= 0x5F && op != 0x57 && op != 0x54 && op != 0x56)
+	let n = if op == 0xD6 || op == 0x7E {
+		8
+	} else {
+		if op == 0x2E || op == 0x2F {
+			if p == 0x66 { 8 } else { 4 }
+		} else {
+			if scalar && p == 0xF2 {
+				8
+			} else {
+				if scalar && p == 0xF3 { 4 } else { 16 }
+			}
+		}
+	}
+	if op == 0x11 || op == 0x29 || op == 0x7F || op == 0xD6 {
+		if mem {
+			// A split MOVUPS must fault before either lane becomes visible.
+			if n == 16 && (ptr & 4095) > PAGE - 16 {
+				if Physical(ptr, CAN_WRITE) < 0 || Physical((ptr & -4096) + PAGE, CAN_WRITE) < 0 {
+					return
+				}
+			}
+			Write(ptr, if n == 4 { 4 } else { 8 }, r[d])
+			if n == 16 {
+				Write(ptr + 8, 8, r[d + 1])
+			}
+		} else {
+			r[s] = if n == 4 {
+				(r[s] & ~MASK32) | (r[d] & MASK32)
+			} else {
+				r[d]
+			}
+			if n == 16 {
+				r[s + 1] = r[d + 1]
+			}
+			if op == 0xD6 {
+				r[s + 1] = 0
+			}
+		}
+		return
+	}
+	let y = if mem {
+		Read(ptr, if n == 4 { 4 } else { 8 })
+	} else {
+		r[s]
+	}
+	let yh = if n != 16 {
+		0
+	} else {
+		if mem { Read(ptr + 8, 8) } else { r[s + 1] }
+	}
+	if r[FAULT] != 0 {
+		return
+	}
+	let x = r[d]
+	if op == 0x10 || op == 0x28 || op == 0x6F || op == 0x7E {
+		r[d] = if n == 4 && !mem {
+			(x & ~MASK32) | (y & MASK32)
+		} else {
+			y
+		}
+		if mem || n == 16 || op == 0x7E {
+			r[d + 1] = yh
+		}
+	} else if op == 0x57 || op == 0xEF {
+		r[d] = x ^ y
+		r[d + 1] = r[d + 1] ^ yh
+	} else if op == 0xDB || op == 0x54 {
+		r[d] = x & y
+		r[d + 1] = r[d + 1] & yh
+	} else if op == 0xEB || op == 0x56 {
+		r[d] = x | y
+		r[d + 1] = r[d + 1] | yh
+	} else if op == 0x6C {
+		r[d + 1] = y
+	} else if op == 0x74 || op == 0xDA {
+		r[d] = Pcmp(x, y, op)
+		r[d + 1] = Pcmp(r[d + 1], yh, op)
+	} else if op == 0x2E || op == 0x2F {
+		if p == 0x66 {
+			Fcmp(DoubleOf(x), DoubleOf(y))
+		} else {
+			Fcmp(FloatOf(x) as F64, FloatOf(y) as F64)
+		}
+	} else if op == 0x2C {
+		let v = if p == 0xF3 {
+			FloatOf(y) as F64
+		} else {
+			DoubleOf(y)
+		}
+		StoreReg(b, w, FloatToInt(v, w))
+	} else if op == 0x5A && p == 0xF2 {
+		r[d] = (x & ~MASK32) | FloatBits(DoubleOf(y) as F32)
+	} else if op == 0x5A && p == 0xF3 {
+		r[d] = DoubleBits(FloatOf(y) as F64)
+	} else if (op == 0x58 || op == 0x59 || op == 0x5C || op == 0x5E) && p == 0xF2 {
+		let u = DoubleOf(x)
+		let v = DoubleOf(y)
+		let z = match op {
+			0x58 => u + v
+			0x59 => u * v
+			0x5C => u - v
+			_ => u / v
+		}
+		r[d] = DoubleBits(z)
+	} else {
+		Fail(10, (p << 16) | op)
+	}
+}

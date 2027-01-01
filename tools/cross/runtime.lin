@@ -1,0 +1,48 @@
+// Freeze the custom-target runtime IR once per toolchain revision.
+import syntax
+import ir
+import diag
+import backend.natcore
+import std.os
+import std.fs
+
+pub fun Main() -> I64 {
+	let args = os.Args()
+	if args.Len() != 3 {
+		return 2
+	}
+	let rt = args[1]
+	let files: List[syntax.FileNode] = []
+	let names: List[String] = [
+		"containers", "panic", "platform", "platform_unix", "platform_windows", "strings", "types",
+	]
+	for name in names {
+		let path = rt + "/" + name + ".lin"
+		let parsed = syntax.ParseSource(fs.ReadText(path).Ok() ?? "")
+		if parsed.errors.Len() != 0 {
+			Println(parsed.errors[0].FormatPlain())
+			return 1
+		}
+		files.Push(parsed.file)
+	}
+	if files.Len() == 0 {
+		Println("No Lin runtime files")
+		return 1
+	}
+	let errors: List[diag.Diagnostic] = []
+	let session = ir.NewCompileSessionForTarget("custom", "x86_64")
+	let runtime = natcore.LoadOrBuildNativeRtIrEx(files, rt, "custom", "x86_64", false, session, errors, false)
+	if errors.Len() > 0 {
+		Println(errors[0].FormatPlain())
+		return 1
+	}
+	let bytes = ir.EncodeIrProgram(runtime.prog)
+	Println("runtime IR " + bytes.Len().ToString() + " bytes")
+	match fs.WriteBytes(args[2], bytes.AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => {
+			Println(e.ToString())
+			1
+		}
+	}
+}

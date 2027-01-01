@@ -1,0 +1,111 @@
+@file:Unsafe
+
+// Clock and input are supplied by the host between instruction budgets.
+// Use the same slow path and exception boundary for both execution modes.
+@Export("prepare")
+pub fun Prepare(budget: I64) -> I64 {
+	if r as I64 == 0 || budget < 1 || budget > 1000000000 {
+		return -1
+	}
+	r[FUEL] = r[COUNT] + budget
+	0
+}
+
+@Export("run")
+pub fun Run(budget: I64) -> I64 {
+	if Prepare(budget) < 0 {
+		return -1
+	}
+	_ = Advance(false)
+	if r[STOP] != 0 {
+		return r[STOP]
+	}
+	if r[HALT] != 0 {
+		return 1
+	}
+	0
+}
+
+@Export("step")
+pub fun Step() -> I32 {
+	if r as I64 == 0 || output as I64 == 0 {
+		return 0i32
+	}
+	Advance(true) as I32
+}
+
+fun Advance(jit: Bool) -> I64 {
+	let limit = r[FUEL]
+	for r[COUNT] < limit && r[STOP] == 0 && r[MISSING] == 0 {
+		if r[PENDING] != 0 && r[IRQ_ACTIVE] == 0 && (r[FL] & IF_BIT) != 0 {
+			if Irq() {
+				nextHead = true
+			}
+		}
+		if r[HALT] != 0 {
+			return 0
+		}
+		let delay = r[IRQ_DELAY]
+		if delay > 0 {
+			r[IRQ_DELAY] -= 1
+		}
+		let pc = r[IP]
+		if r[EFI_ACTIVE] != 0 && pc >= STUB && pc < STUB + 256 && (pc & 15) == 0 {
+			r[AX] = FirmwareCall((pc - STUB) >> 4)
+			r[IP] = Pop()
+			r[COUNT] += 1
+			nextHead = true
+			continue
+		}
+		let f = r[FL]
+		let o = Decoded(pc)
+		if jit && nextHead && r[RETRY] == 0 && r[FAULT] == 0 && delay == 0 && (*o).version >= 0 {
+			if nPending >= BATCH_SIZE || (nPending > 0 && r[COUNT] >= hotAt) {
+				return -1
+			}
+			let entry = Lookup(o)
+			if entry as I64 != 0 {
+				if r[COUNT] + (*entry).length <= limit {
+					r[EXEC_PAGE] = (*o).phys >> 12
+					let span = plans + (*entry).id
+					if (*span).ops != 0 && BulkStep(span, limit) {
+						continue
+					}
+					if (*span).ops == 0 {
+						if (pc & 4095) >= 3968 && ((*o).kind == CMP || (*o).kind == TEST || (*o).kind == MOV) {
+							if BoundaryLoop(o, limit) {
+								continue
+							}
+						} else {
+							Remember(entry)
+						}
+					}
+					return (*entry).id
+				}
+			} else if (*o).hits >= 3 {
+				QueueTrace(o)
+			}
+		}
+		r[RETRY] = 0
+		history[r[COUNT] & 1023] = pc
+		r[COUNT] += 1
+		nextHead = true
+		if r[FAULT] == 0 {
+			(*o).hits += 1
+			Execute(o)
+			let k = (*o).kind
+			if k == BRANCH && r[IP] == (*o).imm {
+				(*o).taken += 1
+			}
+			nextHead = (k >= JUMP && k <= BRANCH) || k == SPECIAL || (k == VECTOR && SseWidth(o) == 0) || k == BIT
+		}
+		if r[FAULT] != 0 {
+			Exception(pc, f)
+			nextHead = true
+		}
+		if r[STOP] != 0 {
+			r[IP] = pc
+		}
+	}
+	0
+}

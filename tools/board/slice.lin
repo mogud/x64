@@ -1,0 +1,23 @@
+@file:Unsafe
+
+// Compile in the same module as the unmodified RV32 CPU and devices.
+// Read only scalar state and the fixed-size byte arrays from the caller.
+pub fun SliceBoard(addr: *U8) -> Bool {
+	let serial: List[U8] = []
+	let rx: List[U8] = []
+	let b = box Board{
+		ram: addr
+		reg: (addr + RAM_BYTES) as *I64
+		serial: serial
+		rx: rx
+	}
+	if !UnpackState(b) || (b.status != RUN && b.status != SLEEP) {
+		return false
+	}
+	let count = Run(b, ControlBlock(b)[1])
+	if b.status == FAULT {
+		return false
+	}
+	PackState(b, count)
+	true
+}

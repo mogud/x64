@@ -1,0 +1,300 @@
+@file:Unsafe
+
+// A translated trace lives entirely on one executable physical page.
+// Revalidate virtual address, physical address and page stamp on entry.
+// This also permits reusing kernel traces across guest CR3 switches.
+const MAX_ENTRIES = 32768
+const MAP_MASK = 65535
+const BATCH_SIZE = 64
+const TRACE_SIZE = 96
+
+@ReprC
+struct Entry {
+	pc: I64
+	phys: I64
+	version: I64
+	id: I64
+	length: I64
+}
+
+unsafe var blocks: *Entry = 0 as *Entry
+unsafe var pending: *Entry = 0 as *Entry
+unsafe var batch: *Entry = 0 as *Entry
+unsafe var lines: **Op = 0 as **Op
+unsafe var nPending: I64 = 0
+unsafe var nBatch: I64 = 0
+unsafe var hotAt: I64 = 0
+const EXEC_PAGE = 114
+const FRONT_MASK = 32767
+unsafe var front: *I64 = 0 as *I64
+unsafe var nextHead: Bool = true
+// Track both caches when recycling a table slot. Generated functions are
+// linked by the dispatcher, never by stale direct references to other ids.
+unsafe var owners: **Entry = 0 as **Entry
+unsafe var tags: *I64 = 0 as *I64
+unsafe var firstSlot: I64 = 1
+
+fun PrepareCompiler() -> Bool {
+	if output as I64 != 0 {
+		return true
+	}
+	owners = Reserve((MAX_ENTRIES + 1) * SizeOf[*Entry]()) as **Entry
+	tags = Reserve((MAX_ENTRIES + 1) * 8) as *I64
+	if owners as I64 == 0 || tags as I64 == 0 {
+		return false
+	}
+	blocks = Reserve((MAP_MASK + 1) * SizeOf[Entry]()) as *Entry
+	pending = Reserve(BATCH_SIZE * SizeOf[Entry]()) as *Entry
+	batch = Reserve(BATCH_SIZE * SizeOf[Entry]()) as *Entry
+	lines = Reserve(TRACE_SIZE * SizeOf[*Op]()) as **Op
+	plans = Reserve((MAX_ENTRIES + 1) * SizeOf[Span]()) as *Span
+	front = Reserve((FRONT_MASK + 1) * 64) as *I64
+	if plans as I64 == 0 || front as I64 == 0 {
+		return false
+	}
+	if blocks as I64 == 0 || pending as I64 == 0 || batch as I64 == 0 || lines as I64 == 0 {
+		return false
+	}
+	output = Reserve(CODE_CAP)
+	output as I64 != 0
+}
+
+fun FindEntry(pc: I64, phys: I64) -> *Entry {
+	let h = ((phys * 0x9E3779B1) >> 12) ^ (pc >> 14) ^ (pc >> 32)
+	let first = h & MAP_MASK
+	var i = 0
+	for i < 4 {
+		let e = blocks + (first + i & MAP_MASK)
+		if (*e).id == 0 || ((*e).pc == pc && (*e).phys == phys) {
+			return e
+		}
+		i += 1
+	}
+	blocks + first
+}
+
+fun Lookup(o: *Op) -> *Entry {
+	let e = FindEntry((*o).pc, (*o).phys)
+	if (*e).id == 0 || (*e).pc != (*o).pc || (*e).phys != (*o).phys || (*e).version != (*o).version {
+		return 0 as *Entry
+	}
+	e
+}
+
+fun QueueTrace(o: *Op) {
+	if (*o).version < 0 || (*o).link < 0 || nPending >= BATCH_SIZE {
+		return
+	}
+	if !Supported(o) {
+		(*o).link = -2
+		return
+	}
+	if nPending == 0 {
+		hotAt = r[COUNT] + 40000
+	}
+	let e = pending + nPending
+	(*e).pc = (*o).pc
+	(*e).phys = (*o).phys
+	(*e).version = (*o).version
+	nPending += 1
+	(*o).link = -1
+}
+
+// Trace only through previously executed instructions. In particular,
+// compiling the untaken path must never fault or set guest A/D bits.
+fun Trace(e: *Entry) -> I64 {
+	let pc = (*e).pc
+	var at = pc
+	var n = 0
+	for n < TRACE_SIZE && (at >> 12) == (pc >> 12) {
+		let o = Slot(at)
+		if (*o).pc != at || (*o).version != (*e).version || (*o).phys != (*e).phys + at - pc ||
+				(*o).hits == 0 || !Supported(o) {
+			break
+		}
+		var j = 0
+		for j < n {
+			if lines[j] as I64 == o as I64 {
+				return n
+			}
+			j += 1
+		}
+		lines[n] = o
+		n += 1
+		let k = (*o).kind
+		if k == BRANCH {
+			at = if (*o).taken * 2 >= (*o).hits {
+				(*o).imm
+			} else {
+				(*o).next
+			}
+		} else if k == JUMP && (*o).a == IMM {
+			at = (*o).imm
+		} else if k == CALL || k == RET || k == JUMP {
+			break
+		} else {
+			at = (*o).next
+		}
+		if at == pc {
+			break
+		}
+	}
+	n
+}
+
+@Export("compile")
+pub fun Compile() -> I64 {
+	if output as I64 == 0 || nPending <= 0 || nBatch > 0 {
+		return 0
+	}
+	if firstSlot + nPending > MAX_ENTRIES + 1 {
+		firstSlot = 1
+	}
+	var i = 0
+	for i < nPending {
+		let e = pending + i
+		i += 1
+		let o = Slot((*e).pc)
+		if (*o).pc != (*e).pc || (*o).phys != (*e).phys || (*o).version != (*e).version {
+			continue
+		}
+		(*o).link = 0
+		if stamps[(*e).phys >> 12] as I64 != (*e).version || Lookup(o) as I64 != 0 {
+			continue
+		}
+		let n = Trace(e)
+		if n == 0 {
+			(*o).link = -2
+			continue
+		}
+		(*e).id = firstSlot + nBatch
+		(*e).length = n
+		batch[nBatch] = *e
+		nBatch += 1
+	}
+	nPending = 0
+	if nBatch == 0 {
+		return 0
+	}
+	let code = BeginTraces(nBatch, firstSlot)
+	i = 0
+	for i < nBatch {
+		let e = batch + i
+		let n = Trace(e)
+		if n < 1 || n != (*e).length {
+			nBatch = 0
+			return -1
+		}
+		let span = plans + (*e).id
+		(*span).ops = 0
+		if Recognize(span, n) {
+			(*span).ops = n
+		}
+		EmitTrace(n)
+		i += 1
+	}
+	EndLength(code)
+	if offset > CODE_CAP {
+		nBatch = 0
+		return -1
+	}
+	offset
+}
+
+// Publish links only after WebAssembly validation and instantiation.
+@Export("install")
+pub fun Install() {
+	if nBatch == 0 {
+		return
+	}
+	var i = 0
+	for i < nBatch {
+		let e = batch + i
+		let id = (*e).id
+		let old = owners[id]
+		if old as I64 != 0 {
+			// Preserve probe chains when an old entry is retired.
+			if (*old).id == id {
+				(*old).version = -1
+			}
+			let f = front + tags[id] * 8
+			if f[4] == id {
+				f[4] = 0
+			}
+		}
+		let dst = FindEntry((*e).pc, (*e).phys)
+		*dst = *e
+		owners[id] = dst
+		tags[id] = FrontIndex((*e).pc)
+		i += 1
+	}
+	firstSlot += nBatch
+	r[JIT_ENTRIES] += nBatch
+	r[JIT_BYTES] += offset
+	nBatch = 0
+}
+
+@Export("addr")
+pub fun Resolve(va: I64, mode: I64) -> I32 {
+	let w = mode & 31
+	let access = (mode >> 4) & CAN_WRITE
+	if (va & 4095) + w <= PAGE {
+		let old = r[CR2]
+		let err = r[ERR]
+		let p = Physical(va, access)
+		if p >= 0 {
+			if access == 0 {
+				return (ram + p) as I64 as I32
+			}
+			if (p >> 12) != r[EXEC_PAGE] {
+				Written(p)
+				if w > 8 && p >= FB && p < FB + FB_BYTES {
+					r[FRAME] += 1
+					Damage(p, w)
+				}
+				return (ram + p) as I64 as I32
+			}
+		}
+		r[CR2] = old
+		r[ERR] = err
+		r[FAULT] = 0
+	}
+	// Split accesses, protection faults and stores to the active code
+	// page take exactly one interpreter step, then re-check translation.
+	r[RETRY] = 1
+	0i32
+}
+
+@Export("mul")
+pub fun Product(x: I64, y: I64, w: I64, unused: I64) -> I64 {
+	Multiply(x, y, w, true, false)
+}
+
+@Export("wide")
+pub fun WideProduct(x: I64, y: I64, w: I64, signed: I64) -> I64 {
+	Multiply(x, y, w, signed != 0, true)
+}
+
+@Export("cc")
+pub fun TestCondition(cc: I64) -> I32 {
+	if Condition(cc) { 1i32 } else { 0i32 }
+}
+
+// Fast links work only under the same address space, privilege and
+// instruction-page stamp. A miss always returns to normal translation.
+fun FrontIndex(pc: I64) -> I64 {
+	(pc ^ (pc >> 17) ^ (pc >> 34)) & FRONT_MASK
+}
+
+fun Remember(e: *Entry) {
+	let pc = (*e).pc
+	let index = FrontIndex(pc)
+	let f = front + index * 8
+	f[0] = pc
+	f[1] = r[TLB_KEY] | r[CS]
+	f[2] = (stamps + r[EXEC_PAGE]) as I64
+	f[3] = (*e).version
+	f[4] = (*e).id
+	f[5] = (*e).length
+	f[6] = r[EXEC_PAGE]
+}

@@ -1,0 +1,298 @@
+@file:Unsafe
+
+// Interrupt gates used by the LinOS long-mode IDT. Even same-CPL
+// interrupts push SS:RSP in this mode. Privilege changes use RSP0.
+fun Interrupt(vec: I64, code: I64, error: Bool) {
+	if vec < 0 || vec > 255 || vec * 16 + 15 > r[IDT_LIMIT] {
+		Fail(4, vec)
+		return
+	}
+	let ip = r[IP]
+	let cs = r[CS]
+	let ss = r[SS]
+	let sp = r[SP]
+	let f = r[FL]
+	r[CS] = 8
+	let addr = r[IDT] + vec * 16
+	let low = Read(addr, 8)
+	let high = Read(addr + 8, 8)
+	if (low & (1 << 47)) == 0 || r[FAULT] != 0 {
+		Fail(4, vec)
+		return
+	}
+	let target = (low & 65535) | ((low >> 32) & 0xFFFF0000) | (high << 32)
+	if (cs & 3) == 3 {
+		r[SP] = Read(r[TSS] + 4, 8)
+		r[SS] = 0
+	}
+	r[SP] = r[SP] & -16
+	Push(ss)
+	Push(sp)
+	Push(f)
+	Push(cs)
+	Push(ip)
+	if error {
+		Push(code)
+	}
+	if r[FAULT] != 0 {
+		Fail(5, vec)
+		return
+	}
+	r[FL] = (f & ~0x10300) | 2
+	r[IP] = target
+	r[CS] = (low >> 16) & 65535
+	r[HALT] = 0
+}
+
+fun Exception(ip: I64, f: I64) {
+	let raw = r[FAULT]
+	let vec = if raw == -1 { 0 } else { raw }
+	r[IP] = ip
+	r[FL] = f
+	r[FAULT] = 0
+	Interrupt(vec, r[ERR], vec == 14 || vec == 13 || vec == 12 || vec == 11 || vec == 10 || vec == 8)
+}
+
+fun Msr(id: I64) -> I64 {
+	match id {
+		0xC0000080 => EFER
+		0xC0000081 => STAR
+		0xC0000082 => LSTAR
+		0xC0000084 => FMASK
+		0xC0000100 => FS
+		0xC0000101 => GS
+		0xC0000102 => KGS
+		_ => 0
+	}
+}
+
+fun Cpuid() {
+	let leaf = r[AX] & MASK32
+	let arg = r[CX]
+	let len = r[DX]
+	r[AX] = 0
+	r[BX] = 0
+	r[CX] = 0
+	r[DX] = 0
+	if leaf == BUILD_LEAF || leaf == PNG_LEAF || leaf == BOARD_LEAF {
+		r[AX] = ServicePort(leaf, arg, len)
+	} else if leaf == 0 {
+		r[AX] = 1
+		r[BX] = 0x756E6547
+		r[DX] = 0x49656E69
+		r[CX] = 0x6C65746E
+	} else if leaf == 1 {
+		r[AX] = 0x6F6
+		r[BX] = 0x10800
+		// TSC, MSR, CMOV, FXSR, SSE, SSE2. Avoid advertising AVX.
+		r[DX] = 0x07008030
+	} else if leaf == 0x80000000 {
+		r[AX] = 0x80000001
+	} else if leaf == 0x80000001 {
+		r[DX] = 0x20000800
+	}
+}
+
+fun FpuContext(addr: I64, restore: Bool) {
+	if restore {
+		r[MXCSR] = Read(addr + 24, 4)
+	} else {
+		Write(addr, 2, 0x37F)
+		Write(addr + 24, 4, r[MXCSR])
+		Write(addr + 28, 4, 0xFFFF)
+	}
+	var i = 0
+	for i < 32 {
+		if restore {
+			r[XMM + i] = Read(addr + 160 + i * 8, 8)
+		} else {
+			Write(addr + 160 + i * 8, 8, r[XMM + i])
+		}
+		i += 1
+	}
+}
+
+fun Special(o: *Op) {
+	let op = (*o).sub
+	let a = (*o).a
+	let b = (*o).b
+	if op == 0x9C {
+		Push(r[FL] | 2)
+		return
+	}
+	if op == 0x9D {
+		let mask = if (r[CS] & 3) != 0 { 0xCD5 } else { 0xED5 }
+		r[FL] = (r[FL] & ~mask) | (Pop() & mask) | 2
+		return
+	}
+	if op == 0xC9 {
+		r[SP] = r[BP]
+		r[BP] = Pop()
+		return
+	}
+	if op == 0xF8 || op == 0xF9 {
+		r[FL] = (r[FL] & ~CF) | (op & 1)
+		return
+	}
+	if op == 0xFC || op == 0xFD {
+		r[FL] = (r[FL] & ~DF) | ((op & 1) << 10)
+		return
+	}
+	if op == 0x1A2 {
+		Cpuid()
+		return
+	}
+	if op == 0x131 {
+		let t = Clock()
+		r[AX] = t & MASK32
+		r[DX] = (t >> 32) & MASK32
+		return
+	}
+	if op == 0x105 {
+		if (r[EFER] & 1) == 0 {
+			r[FAULT] = 6
+			return
+		}
+		r[CX] = r[IP]
+		r[11] = r[FL]
+		r[FL] = (r[FL] & ~r[FMASK]) | 2
+		r[CS] = (r[STAR] >> 32) & 0xFFFC
+		r[SS] = r[CS] + 8
+		r[IP] = r[LSTAR]
+		return
+	}
+	if op == 0x1AE {
+		if a != MEM && b >= 5 { // fences
+			return
+		}
+		if b <= 1 {
+			FpuContext(Address(o), b == 1)
+			return
+		}
+		if b == 2 {
+			r[MXCSR] = Read(Address(o), 4)
+			return
+		}
+		if b == 3 {
+			Write(Address(o), 4, r[MXCSR])
+			return
+		}
+	}
+	if (r[CS] & 3) != 0 {
+		r[FAULT] = 13
+		r[ERR] = 0
+		return
+	}
+	if op == 0x107 {
+		let selector = (r[STAR] >> 48) & 0xFFFC
+		r[SS] = selector + 8 | 3
+		r[CS] = selector + 16 | 3
+		r[IP] = r[CX]
+		r[FL] = r[11] | 2
+		return
+	}
+	if op == 0xCF || op == 0xCB {
+		let ip = Pop()
+		let cs = Pop()
+		if op == 0xCF {
+			let flags = Pop()
+			let sp = Pop()
+			let ss = Pop()
+			r[FL] = flags | 2
+			r[SP] = sp
+			r[SS] = ss & 65535
+		}
+		r[IP] = ip
+		r[CS] = cs & 65535
+		return
+	}
+	if op == 0xFA {
+		r[FL] = r[FL] & ~IF_BIT
+		return
+	}
+	if op == 0xFB {
+		r[FL] = r[FL] | IF_BIT
+		r[IRQ_DELAY] = 1
+		return
+	}
+	if op == 0xF4 {
+		r[HALT] = 1
+		return
+	}
+	if op == 0x8E {
+		if b == 2 {
+			r[SS] = ReadOp(o, a, 2)
+		}
+		if b == 4 {
+			r[FS] = 0
+		}
+		if b == 5 {
+			r[GS] = 0
+		}
+		return
+	}
+	if op == 0x8C {
+		WriteOp(o, a, 2, if b == 1 { r[CS] } else { r[SS] })
+		return
+	}
+	if op == 0x130 || op == 0x132 {
+		let index = Msr(r[CX] & MASK32)
+		if index == 0 {
+			Fail(6, r[CX])
+			return
+		}
+		if op == 0x130 {
+			r[index] = (r[DX] << 32) | (r[AX] & MASK32)
+		} else {
+			r[DX] = (r[index] >> 32) & MASK32
+			r[AX] = r[index] & MASK32
+		}
+		return
+	}
+	if op == 0x120 || op == 0x122 {
+		let idx = match b {
+			0 => CR0
+			2 => CR2
+			3 => CR3
+			4 => CR4
+			_ => 0
+		}
+		if idx == 0 || a >= 16 {
+			Fail(7, b)
+			return
+		}
+		if op == 0x120 {
+			r[a] = r[idx]
+		} else {
+			r[idx] = r[a]
+			if idx == CR3 {
+				Invalidate()
+			}
+		}
+		return
+	}
+	if op == 0x101 {
+		if a == AX && b == 7 {
+			let v = r[GS]
+			r[GS] = r[KGS]
+			r[KGS] = v
+			return
+		}
+		if a == MEM && b == 7 {
+			Invalidate()
+			return
+		}
+		if a == MEM && (b == 2 || b == 3) {
+			let p = Address(o)
+			r[if b == 2 { GDT } else { IDT }] = Read(p + 2, 8)
+			r[if b == 2 { GDT_LIMIT } else { IDT_LIMIT }] = Read(p, 2)
+			return
+		}
+	}
+	if op == 0x100 && b == 3 {
+		let at = r[GDT] + (ReadOp(o, a, 2) & -8)
+		r[TSS] = Read(at + 2, 2) | (Read(at + 4, 1) << 16) | (Read(at + 7, 1) << 24) | (Read(at + 8, 4) << 32)
+		return
+	}
+	Fail(8, op)
+}

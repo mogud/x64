@@ -1,0 +1,100 @@
+@file:Unsafe
+
+import core.mem
+
+// The nested board is stateless outside LinOS. Each batch contains RAM,
+// 32 registers, fixed-size scalar fields, a UART queue and output space.
+// No guest pointers, List headers or strings cross the boundary.
+pub const JOB_SIZE = RAM_BYTES + 32 * 8 + 4096 + 65536
+const JOB_LIMIT = 1400000
+const JOB_TAG = 0x31335652
+const SERIAL_AT = 4096
+const INPUT_AT = 512
+
+fun ControlBlock(b: ^Board) -> *I64 {
+	(b.ram + RAM_BYTES + 32 * 8) as *I64
+}
+
+fun PackState(b: ^Board, budget: I64) {
+	let p = ControlBlock(b)
+	mem.Zero(p as *U8, 4096 + 65536)
+	p[0] = JOB_TAG
+	p[1] = budget
+	p[2] = Queued(b)
+	p[3] = b.serial.Len()
+	p[4] = b.pc
+	p[5] = b.status
+	p[6] = b.instructions
+	p[7] = b.code
+	p[8] = b.trapCount
+	p[9] = b.video
+	p[10] = b.width
+	p[11] = b.height
+	p[12] = b.pitch
+	p[13] = b.frames
+	p[14] = b.selector
+	p[15] = b.cursor
+	p[16] = b.dmaHigh
+	p[17] = b.buttons
+	p[18] = b.leds
+	p[19] = b.clock
+	p[20] = b.compare
+	p[21] = b.software
+	p[22] = b.mstatus
+	p[23] = b.mie
+	p[24] = b.mtvec
+	p[25] = b.mepc
+	p[26] = b.mcause
+	p[27] = b.mscratch
+	p[28] = b.mtval
+	let data = p as *U8
+	for i in 0..p[2] {
+		data[INPUT_AT + i] = b.rx[b.head + i]
+	}
+	for i in 0..p[3] {
+		data[SERIAL_AT + i] = b.serial[i]
+	}
+}
+
+fun UnpackState(b: ^Board) -> Bool {
+	let p = ControlBlock(b)
+	if p[0] != JOB_TAG || p[1] < 0 || p[1] > JOB_LIMIT || p[2] < 0 || p[2] > 256 || p[3] < 0 || p[3] > SERIAL_LIMIT {
+		return false
+	}
+	b.pc = p[4]
+	b.status = p[5]
+	b.instructions = p[6]
+	b.code = p[7]
+	b.trapCount = p[8]
+	b.video = p[9]
+	b.width = p[10]
+	b.height = p[11]
+	b.pitch = p[12]
+	b.frames = p[13]
+	b.selector = p[14]
+	b.cursor = p[15]
+	b.dmaHigh = p[16]
+	b.buttons = p[17]
+	b.leds = p[18]
+	b.clock = p[19]
+	b.compare = p[20]
+	b.software = p[21]
+	b.mstatus = p[22]
+	b.mie = p[23]
+	b.mtvec = p[24]
+	b.mepc = p[25]
+	b.mcause = p[26]
+	b.mscratch = p[27]
+	b.mtval = p[28]
+	let data = p as *U8
+	b.rx.Clear()
+	b.head = 0
+	b.serial.Clear()
+	for i in 0..p[2] {
+		b.rx.Push(data[INPUT_AT + i])
+	}
+	for i in 0..p[3] {
+		b.serial.Push(data[SERIAL_AT + i])
+	}
+	true
+}

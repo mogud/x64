@@ -1,0 +1,440 @@
+@file:Unsafe
+
+import core.simd
+
+// Recognize bounded fill and copy loops in decoded instructions. There
+// are no guest symbols or image-specific addresses here. All invariants
+// must survive the loop, including the optional safepoint poll.
+@ReprC
+struct Span {
+	ops: I64
+	width: I64
+	index: I64
+	stride: I64
+	bound: I64
+	from: I64
+	to: I64
+	value: I64
+	mask: I64
+	poll: I64
+	sign: I64
+	form: I64
+	temp: I64
+	pointer: I64
+	pollReg: I64
+}
+
+unsafe var plans: *Span = 0 as *Span
+
+fun IsOp(i: I64, kind: I64, w: I64, a: I64, b: I64) -> Bool {
+	let o = lines[i]
+	(*o).kind == kind && (*o).w == w && (*o).a == a && (*o).b == b
+}
+
+fun SimpleAddress(i: I64, index: I64, scale: I64) -> Bool {
+	let o = lines[i]
+	(*o).base < 16 && (*o).seg == ZERO && (*o).disp == 0 && (*o).index == index &&
+		(index == ZERO || (*o).scale == scale)
+}
+
+fun Distinct(mask: I64, id: I64) -> Bool {
+	id >= 0 && id < 16 && (mask & (1 << id)) == 0
+}
+
+fun ByteLoop(p: *Span, n: I64) -> Bool {
+	if n != 8 {
+		return false
+	}
+	let idx = (*lines[0]).a
+	let t = (*lines[2]).a
+	let src = (*lines[2]).base
+	let dest = (*lines[3]).base
+	if idx >= 16 || !Distinct(1 << idx, t) || !Distinct((1 << idx) | (1 << t), src) ||
+			!Distinct((1 << idx) | (1 << t) | (1 << src), dest) {
+		return false
+	}
+	if !IsOp(0, TEST, 8, idx, idx) || (*lines[1]).kind != BRANCH || (*lines[1]).sub != 14 ||
+			!IsOp(2, LOAD_Z, 4, t, MEM) || (*lines[2]).sub != 1 || !SimpleAddress(2, ZERO, 0) ||
+			!IsOp(3, MOV, 1, MEM, t) || !SimpleAddress(3, ZERO, 0) || !IsOp(6, SUB, 8, idx, IMM) ||
+			(*lines[6]).imm != 1 {
+		return false
+	}
+	var i = 4
+	for i < 6 {
+		let o = lines[i]
+		let reg = if i == 4 { dest } else { src }
+		if (*o).kind != LEA || (*o).a != reg || (*o).base != reg || (*o).disp != 1 ||
+				(*o).w != 8 || (*o).seg != ZERO || (*o).index != ZERO {
+			return false
+		}
+		i += 1
+	}
+	(*p).index = idx
+	(*p).stride = -1
+	(*p).temp = t
+	(*p).from = src
+	(*p).to = dest
+	(*p).width = 1
+	true
+}
+
+fun Recognize(p: *Span, n: I64) -> Bool {
+	if n < 6 || n > 18 {
+		return false
+	}
+	let last = lines[n - 1]
+	if (*last).kind != JUMP || (*last).a != IMM || (*last).imm != (*lines[0]).pc {
+		return false
+	}
+	(*p).sign = 0
+	(*p).poll = -1
+	(*p).mask = -1
+	(*p).from = ZERO
+	if (*lines[0]).kind == TEST {
+		return ByteLoop(p, n)
+	}
+
+	var base = 0
+	var clobbered = 0
+	if (*lines[0]).kind == MOV && n >= 10 {
+		let o = lines[0]
+		let flag = (*o).a
+		if !IsOp(0, MOV, 4, flag, MEM) || flag >= 16 || (*o).base != ZERO ||
+				(*o).index != ZERO || (*o).seg != ZERO || (*o).disp < 0 ||
+				!IsOp(1, TEST, 8, flag, flag) || (*lines[2]).kind != BRANCH || (*lines[2]).sub != 5 {
+			return false
+		}
+		(*p).poll = (*o).disp
+		(*p).pollReg = flag
+		clobbered = 1 << flag
+		base = 3
+	}
+
+	let check = lines[base]
+	let cond = lines[base + 1]
+	let idx = (*check).a
+	let bound = (*check).b
+	let tmp = (*lines[base + 2]).a
+	if !Distinct(clobbered, idx) || !Distinct(clobbered, bound) || idx == bound ||
+			(*check).kind != CMP || (*check).w != 8 || (*cond).kind != BRANCH ||
+			((*cond).sub != 13 && (*cond).sub != 3) || !IsOp(base + 2, MOV, 8, tmp, idx) ||
+			!Distinct((1 << idx) | (1 << bound), tmp) {
+		return false
+	}
+	clobbered = clobbered | (1 << tmp) | (1 << idx)
+	(*p).index = idx
+	(*p).bound = bound
+	(*p).temp = tmp
+	var tail = n - 2
+	if IsOp(tail, LOAD_S, 8, idx, idx) && (*lines[tail]).sub == 4 {
+		(*p).sign = 1
+		tail -= 1
+	}
+	let step = (*lines[tail]).imm
+	if !IsOp(tail, ADD, 8, idx, IMM) || step < 1 || step > 8 || tail < base + 4 {
+		return false
+	}
+	(*p).stride = step
+	let store = lines[tail - 1]
+	let width = (*store).w
+	let value = (*store).b
+	if (*store).kind != MOV || (*store).a != MEM || value >= 16 || width % step != 0 {
+		return false
+	}
+	(*p).width = width
+	(*p).value = value
+	let scale = if width == step {
+		0
+	} else {
+		if width == 2 * step {
+			1
+		} else {
+			if width == 4 * step { 2 } else { 3 }
+		}
+	}
+	let at = base + 3
+	if tail == at + 1 || (tail == at + 2 && (*lines[at]).kind == LEA) {
+		if !SimpleAddress(at, tmp, scale) {
+			return false
+		}
+		(*p).to = (*lines[at]).base
+		(*p).form = if tail == at + 1 { 0 } else { 1 }
+		if tail == at + 2 {
+			if (*lines[at]).a != tmp || (*lines[at]).w != 8 || (*store).base != tmp ||
+					!SimpleAddress(tail - 1, ZERO, 0) {
+				return false
+			}
+		}
+		if !Distinct(clobbered, value) {
+			return false
+		}
+	} else if tail == at + 2 && (*lines[at]).kind == MOV {
+		if !IsOp(at, MOV, width, value, MEM) || !SimpleAddress(at, tmp, scale) ||
+				!SimpleAddress(tail - 1, tmp, scale) || value == tmp || value == idx {
+			return false
+		}
+		clobbered = clobbered | (1 << value)
+		(*p).form = 2
+		(*p).to = (*store).base
+		(*p).from = (*lines[at]).base
+	} else if tail == at + 6 || tail == at + 8 {
+		let pointer = (*store).base
+		if value == idx || value == tmp ||
+				!Distinct((1 << value) | (1 << tmp) | (1 << idx), pointer) ||
+				!IsOp(at, MOV, 8, value, tmp) || !IsOp(at + 1, SHIFT, 8, value, IMM) ||
+				(*lines[at + 1]).sub != 4 || (*lines[at + 1]).imm != scale ||
+				(*lines[at + 2]).kind != LEA || (*lines[at + 2]).a != pointer ||
+				(*lines[at + 2]).w != 8 || !SimpleAddress(at + 2, value, 0) ||
+				(*lines[at + 3]).kind != LEA || (*lines[at + 3]).a != tmp ||
+				(*lines[at + 3]).w != 8 || !SimpleAddress(at + 3, value, 0) ||
+				!IsOp(at + 4, MOV, width, value, MEM) || (*lines[at + 4]).base != tmp ||
+				!SimpleAddress(at + 4, ZERO, 0) || !SimpleAddress(tail - 1, ZERO, 0) {
+			return false
+		}
+		(*p).form = 3
+		(*p).pointer = pointer
+		if tail == at + 8 {
+			(*p).form = 4
+			if !IsOp(at + 5, MOV, 8, tmp, IMM) || !IsOp(at + 6, AND, width, value, tmp) {
+				return false
+			}
+			(*p).mask = (*lines[at + 5]).imm
+		}
+		clobbered = clobbered | (1 << pointer) | (1 << value)
+		(*p).to = (*lines[at + 2]).base
+		(*p).from = (*lines[at + 3]).base
+	} else {
+		return false
+	}
+	Distinct(clobbered, bound) && Distinct(clobbered, (*p).to) && ((*p).from == ZERO || Distinct(clobbered, (*p).from))
+}
+
+fun MaskedCopy(dst: *U8, src: *U8, len: I64, mask: I64) {
+	let pair = simd.I64x2.Splat(mask)
+	var i = 0
+	for i + 64 <= len {
+		let p = (src + i) as *I64
+		let q = (dst + i) as *I64
+		(simd.I64x2.Load(p) & pair).Store(q)
+		(simd.I64x2.Load(p + 2) & pair).Store(q + 2)
+		(simd.I64x2.Load(p + 4) & pair).Store(q + 4)
+		(simd.I64x2.Load(p + 6) & pair).Store(q + 6)
+		i += 64
+	}
+	for i + 16 <= len {
+		let v = simd.I64x2.Load((src + i) as *I64)
+		(v & pair).Store((dst + i) as *I64)
+		i += 16
+	}
+	if i < len {
+		*((dst + i) as *I64) = *((src + i) as *I64) & mask
+	}
+}
+
+// Work on one translated page at a time. The recognizer only accepts
+// loops whose final ADD or SUB replaces all arithmetic flags. Rebuild
+// their live temporaries from the last iteration, even at a fuel edge.
+fun BulkStep(p: *Span, limit: I64) -> Bool {
+	let idx = (*p).index
+	let stride = (*p).stride
+	let w = (*p).width
+	let ops = (*p).ops
+	let start = r[idx]
+	if start < 0 {
+		return false
+	}
+	var count = start
+	var off = 0
+	if stride > 0 {
+		let bound = r[(*p).bound]
+		if bound <= start || ((*p).sign != 0 && bound >= 0x7FFFFFF0) {
+			return false
+		}
+		count = (bound - start) / stride
+		off = start * (w / stride)
+	}
+	let budget = (limit - r[COUNT]) / ops
+	if count > budget {
+		count = budget
+	}
+	if count < 3 {
+		return false
+	}
+	let dst = r[(*p).to] + off
+	let bytes = PAGE - (dst & 4095)
+	if count > bytes / w {
+		count = bytes / w
+	}
+	let src = r[(*p).from] + off
+	if (*p).from != ZERO {
+		let available = (PAGE - (src & 4095)) / w
+		if count > available {
+			count = available
+		}
+	}
+	if count < 3 {
+		return false
+	}
+	var flag = -1
+	if (*p).poll >= 0 {
+		let poll = (*p).poll
+		if (poll & 4095) > PAGE - 4 {
+			return false
+		}
+		flag = Probe(poll, 0)
+		if flag < 0 || Raw(ram + flag, 4) != 0 {
+			return false
+		}
+	}
+	var source = -1
+	if (*p).from != ZERO {
+		source = Probe(src, 0)
+		if source < 0 {
+			return false
+		}
+	}
+	let d = Probe(dst, CAN_WRITE)
+	if d < 0 || stamps[d >> 12] != 0i32 || (flag >= 0 && (flag >> 12) == (d >> 12)) {
+		return false
+	}
+	let len = count * w
+	let last = len - w
+	var value = 0
+	if source >= 0 {
+		// A forward copy that would feed its own later reads is scalar.
+		if d > source && d - source < len {
+			return false
+		}
+		value = Raw(ram + source + last, w) & (*p).mask
+		if (*p).mask == -1 {
+			CopyBytes(ram + d, ram + source, len)
+		} else {
+			var i = 0
+			if w == 8 {
+				MaskedCopy(ram + d, ram + source, len, (*p).mask)
+			} else {
+				for i < len {
+					PutRaw(ram + d + i, w, Raw(ram + source + i, w) & (*p).mask)
+					i += w
+				}
+			}
+		}
+	} else {
+		let v = r[(*p).value]
+		var i = 0
+		if w == 1 {
+			FillBytes(ram + d, v as I32, len)
+		} else if w == 8 {
+			for i < len {
+				*((ram + d + i) as *I64) = v
+				i += 8
+			}
+		} else if w == 4 {
+			for i < len {
+				*((ram + d + i) as *U32) = v as U32
+				i += 4
+			}
+		} else {
+			for i < len {
+				*((ram + d + i) as *U16) = v as U16
+				i += 2
+			}
+		}
+	}
+	Written(d)
+	if d >= FB && d < FB + FB_BYTES {
+		r[FRAME] += count - 1
+		Damage(d, len)
+	}
+	let tmp = (*p).temp
+	let before = start + stride * (count - 1)
+	if stride < 0 {
+		r[tmp] = value
+		r[(*p).to] += count
+		r[(*p).from] += count
+		r[idx] = Arithmetic(SUB, 8, before, 1)
+	} else {
+		if flag >= 0 {
+			r[(*p).pollReg] = 0
+		}
+		let form = (*p).form
+		r[tmp] = if form == 1 { dst + last } else { before }
+		if form >= 3 {
+			r[(*p).pointer] = dst + last
+			r[tmp] = if form == 4 { (*p).mask } else { src + last }
+			r[(*p).value] = off + last
+		}
+		if form >= 2 {
+			StoreReg((*p).value, w, value)
+		}
+		r[idx] = Arithmetic(ADD, 8, before, stride)
+	}
+	r[COUNT] += count * ops
+	r[BULK] += count * ops
+	true
+}
+
+fun Probe(va: I64, mode: I64) -> I64 {
+	let cr2 = r[CR2]
+	let err = r[ERR]
+	let p = Physical(va, mode)
+	if p < 0 {
+		r[CR2] = cr2
+		r[ERR] = err
+		r[FAULT] = 0
+	}
+	p
+}
+
+// Even a single split instruction precludes a normal one-page trace.
+// Reuse the same loop recognizer, only when both executable mappings
+// are already hot. Never probe a page the guest hasn't executed.
+fun BoundaryLoop(head: *Op, limit: I64) -> Bool {
+	let pc = (*head).pc
+	let boundary = (pc & -4096) + PAGE
+	let mode = CAN_EXEC | ((r[CS] & 2) << 1) | TLB_PRESENT
+	let index = ((boundary >> 12) & TLB_MASK) * 2
+	if (tlb[index] & (-4096 | mode)) != ((boundary ^ r[TLB_KEY]) | mode) {
+		return false
+	}
+	let second = tlb[index + 1]
+	if stamps[second >> 12] == 0i32 {
+		return false
+	}
+	var at = pc
+	var n = 0
+	for n < 18 {
+		let o = Slot(at)
+		let phys = if at >= boundary {
+			second + at - boundary
+		} else {
+			(*head).phys + at - pc
+		}
+		if (*o).pc != at || (*o).phys != phys || (*o).hits == 0 {
+			return false
+		}
+		if (*o).version < 0 {
+			// A split instruction has no single code-page version.
+			if at >= boundary || (*o).next <= boundary {
+				return false
+			}
+			_ = Decoded(at)
+		} else if (*o).version != stamps[phys >> 12] as I64 {
+			return false
+		}
+		lines[n] = o
+		n += 1
+		at = (*o).next
+		if (*o).kind == JUMP {
+			if at <= boundary || !Recognize(plans, n) {
+				return false
+			}
+			(*plans).ops = n
+			return BulkStep(plans, limit)
+		}
+		if (*o).kind == BAD || at <= (*o).pc {
+			return false
+		}
+	}
+	false
+}

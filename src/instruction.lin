@@ -1,0 +1,189 @@
+@file:Unsafe
+
+// Operand numbers 0..15 select general registers. The register file keeps
+// XMM0..15 in pairs at 32..63. The following values are decoder-only.
+const AH = 84
+const MEM = 90
+const IMM = 91
+const BAD = 0
+const MOV = 1
+const LOAD_Z = 2
+const LOAD_S = 3
+const LEA = 4
+const XCHG = 5
+const PUSH = 6
+const POP = 7
+// x86 ALU opcode order.
+const ADD = 8
+const OR = 9
+const ADC = 10
+const SBB = 11
+const AND = 12
+const SUB = 13
+const XOR = 14
+const CMP = 15
+const TEST = 16
+const INC = 17
+const DEC = 18
+const NEG = 19
+const NOT = 20
+const SHIFT = 21
+const MUL = 22
+const WIDE = 23
+const SIGN = 24
+const JUMP = 25
+const CALL = 26
+const RET = 27
+const BRANCH = 28
+const CMOV = 29
+const SET = 30
+const NOP = 31
+const SPECIAL = 32
+const STRING = 33
+const VECTOR = 34
+const BIT = 35
+const PORT = 36
+const CACHE_SIZE = 131072
+
+@ReprC
+struct Op {
+	pc: I64
+	phys: I64
+	version: I64
+	next: I64
+	kind: I64
+	w: I64
+	a: I64
+	b: I64
+	base: I64
+	index: I64
+	scale: I64
+	seg: I64
+	disp: I64
+	imm: I64
+	sub: I64
+	prefix: I64
+	rex: I64
+	hits: I64
+	link: I64
+	taken: I64
+}
+
+unsafe var cache: *Op = 0 as *Op
+
+fun CacheInit() -> Bool {
+	cache = Reserve(CACHE_SIZE * SizeOf[Op]()) as *Op
+	cache as I64 != 0
+}
+
+fun Slot(pc: I64) -> *Op {
+	cache + ((pc ^ (pc >> 17) ^ (pc >> 34)) & CACHE_SIZE - 1)
+}
+
+fun Address(o: *Op) -> I64 {
+	r[(*o).seg] + r[(*o).base] + (r[(*o).index] << (*o).scale) + (*o).disp
+}
+
+fun Mask(w: I64) -> I64 {
+	if w == 8 {
+		return -1
+	}
+	(1 << (8 * w)) - 1
+}
+
+fun Signed(v: I64, w: I64) -> I64 {
+	let bits = 64 - 8 * w
+	(v << bits) >> bits
+}
+
+fun ReadOp(o: *Op, id: I64, w: I64) -> I64 {
+	if id < 16 {
+		return r[id] & Mask(w)
+	}
+	if id == MEM {
+		return Read(Address(o), w)
+	}
+	if id == IMM {
+		return (*o).imm & Mask(w)
+	}
+	if id >= AH && id < AH + 4 {
+		return (r[id - AH] >> 8) & 255
+	}
+	0
+}
+
+fun StoreReg(id: I64, w: I64, v: I64) {
+	if w == 8 {
+		r[id] = v
+		return
+	}
+	if w == 4 {
+		r[id] = v & MASK32
+		return
+	}
+	if id >= AH {
+		r[id - AH] = (r[id - AH] & -65281) | ((v & 255) << 8)
+		return
+	}
+	let mask = Mask(w)
+	r[id] = (r[id] & ~mask) | (v & mask)
+}
+
+fun WriteOp(o: *Op, id: I64, w: I64, v: I64) {
+	if r[FAULT] != 0 {
+		return
+	}
+	if id == MEM {
+		Write(Address(o), w, v)
+	} else {
+		StoreReg(id, w, v)
+	}
+}
+
+fun Decoded(pc: I64) -> *Op {
+	let phys = Physical(pc, CAN_EXEC)
+	let o = Slot(pc)
+	if phys < 0 {
+		return o
+	}
+	let pfn = phys >> 12
+	if stamps[pfn] == 0i32 {
+		stamps[pfn] = 1i32
+	}
+	if (*o).pc != pc || (*o).phys != phys || (*o).version != stamps[pfn] as I64 {
+		(*o).pc = pc
+		(*o).phys = phys
+		(*o).version = stamps[pfn] as I64
+		(*o).next = pc
+		(*o).kind = BAD
+		(*o).w = 4
+		(*o).a = 0
+		(*o).b = IMM
+		(*o).base = ZERO
+		(*o).index = ZERO
+		(*o).scale = 0
+		(*o).seg = ZERO
+		(*o).disp = 0
+		(*o).imm = 0
+		(*o).sub = 0
+		(*o).prefix = 0
+		(*o).rex = 0
+		(*o).hits = 0
+		(*o).link = 0
+		(*o).taken = 0
+		Decode(o)
+		if (*o).base == IP {
+			(*o).base = ZERO
+			(*o).disp += (*o).next
+		}
+		// Re-decode split instructions so neither page can become stale.
+		if (((*o).next - 1) >> 12) != (pc >> 12) {
+			(*o).version = -1
+		}
+		if (*o).next - pc > 15 || r[FAULT] != 0 {
+			(*o).kind = BAD
+			(*o).version = -1
+		}
+	}
+	o
+}
